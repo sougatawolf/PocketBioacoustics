@@ -3,8 +3,8 @@ name: Build and Release PocketBioacoustics APK
 on:
   workflow_dispatch:
   push:
-    tags:
-      - 'v*'
+    branches:
+      - main
 
 permissions:
   contents: write
@@ -29,20 +29,83 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build APK
-        run: gradle assembleDebug
+      - name: Read exact version from AI Studio (no rename)
+        id: version
+        run: |
+          python3 - << 'EOF'
+          import json, os, pathlib, re
 
-      - name: Rename APK
-        run: mv app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/PocketBioacoustics.apk
+          version = None
+
+          # 1. Read versionName from Gradle files created/edited in AI Studio
+          for p in ["app/build.gradle.kts", "app/build.gradle", "build.gradle.kts", "build.gradle"]:
+              path = pathlib.Path(p)
+              if path.exists():
+                  text = path.read_text(encoding="utf-8")
+                  m = re.search(r'versionName\s*=?\s*["\']([^"\']+)["\']', text)
+                  if m:
+                      version = m.group(1).strip()
+                      break
+
+          # 2. Fallback to metadata.json or package.json if needed
+          if not version:
+              for jp in ["metadata.json", "package.json"]:
+                  path = pathlib.Path(jp)
+                  if path.exists():
+                      data = json.loads(path.read_text(encoding="utf-8"))
+                      if "version" in data:
+                          version = str(data["version"]).strip()
+                          break
+
+          if not version:
+              raise SystemExit("ERROR: Could not find versionName in build.gradle(.kts) or version in metadata.json/package.json")
+
+          tag_version = version if version.startswith("v") else f"v{version}"
+          apk_name = f"PocketBioacoustics-{tag_version}.apk"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"raw_version={version}\n")
+              fh.write(f"tag_version={tag_version}\n")
+              fh.write(f"apk_name={apk_name}\n")
+
+          print(f"AI Studio version: {version} -> APK: {apk_name}")
+          EOF
+
+      - name: Build APK
+        run: |
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug
+          else
+            gradle assembleDebug
+          fi
+
+      - name: Rename APK with AI Studio version
+        run: |
+          APK_PATH=$(find app/build/outputs/apk -type f -name "*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "ERROR: No APK generated!"
+            exit 1
+          fi
+          mkdir -p release-output
+          cp "$APK_PATH" "release-output/${{ steps.version.outputs.apk_name }}"
+          ls -lh release-output/
+
+      - name: Upload APK as Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.apk_name }}
+          path: release-output/${{ steps.version.outputs.apk_name }}
 
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.1
-          name: "PocketBioacoustics v1.0.1"
+          tag_name: ${{ steps.version.outputs.tag_version }}
+          name: "PocketBioacoustics ${{ steps.version.outputs.tag_version }}"
+          generate_release_notes: true
           body: |
             ### 📲 How to Install on Android
-            1. Tap **PocketBioacoustics.apk** under **Assets** below to download.
+            1. Tap **${{ steps.version.outputs.apk_name }}** under **Assets** below to download.
             2. Open the downloaded file on your Android device.
             3. Tap **Install** (if prompted, allow *Install from Unknown Sources*).
-          files: app/build/outputs/apk/debug/PocketBioacoustics.apk
+          files: release-output/${{ steps.version.outputs.apk_name }}
