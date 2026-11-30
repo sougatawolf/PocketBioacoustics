@@ -97,6 +97,8 @@ import com.example.ui.components.PlaybackWaveformCanvas
 import com.example.ui.components.SegmentedDiskUsageBar
 import com.example.ui.components.SpectrogramZoomToolbar
 import com.example.ui.components.TimeWindowZoomToolbar
+import com.example.ui.tour.TourTargetId
+import com.example.ui.tour.tourTarget
 import com.example.util.Formatters
 import kotlinx.coroutines.launch
 
@@ -122,6 +124,7 @@ fun ArchiveScreen(
     onDeleteRecording: (RecordingFile) -> Unit,
     onExportRecording: (RecordingFile, Uri) -> Unit,
     onGoToStudio: () -> Unit,
+    activeTourTarget: TourTargetId? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -137,6 +140,14 @@ fun ArchiveScreen(
 
     LaunchedEffect(playbackInspectorState.inspectedRecording?.path) {
         spectrogramFreqRange = 0f..1f
+    }
+
+    LaunchedEffect(activeTourTarget) {
+        when (activeTourTarget) {
+            TourTargetId.ARCHIVE_FOLDER -> listState.animateScrollToItem(0)
+            TourTargetId.ARCHIVE_INSPECTOR -> listState.animateScrollToItem(1)
+            else -> Unit
+        }
     }
 
     val showFloatingMiniBar by remember {
@@ -230,7 +241,8 @@ fun ArchiveScreen(
                             } else {
                                 onResetDefaultFolder()
                             }
-                        }
+                        },
+                        modifier = Modifier.tourTarget(TourTargetId.ARCHIVE_FOLDER)
                     )
                 }
 
@@ -247,7 +259,8 @@ fun ArchiveScreen(
                         },
                         onTogglePlay = { rec -> onTogglePlay(rec) },
                         onSeek = onSeekPlayback,
-                        onStop = onStopPlayback
+                        onStop = onStopPlayback,
+                        modifier = Modifier.tourTarget(TourTargetId.ARCHIVE_INSPECTOR)
                     )
                 }
 
@@ -422,7 +435,8 @@ private fun PlaybackTelemetryCard(
     onToggleSpectrogramExpanded: () -> Unit,
     onTogglePlay: (RecordingFile) -> Unit,
     onSeek: (Long) -> Unit,
-    onStop: () -> Unit
+    onStop: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val recording = inspectorState.inspectedRecording
     val isLoaded = recording != null && playbackState.activeFilePath == recording.path
@@ -464,7 +478,7 @@ private fun PlaybackTelemetryCard(
         shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .animateContentSize()
             .testTag("playback_telemetry_card")
@@ -800,7 +814,8 @@ private fun ArchiveSummaryCard(
     storageUsageEstimate: StorageUsageEstimate,
     onRefresh: () -> Unit,
     onChangeFolderClick: () -> Unit,
-    onResetDefaultFolder: () -> Unit
+    onResetDefaultFolder: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val snap = storageUsageEstimate.snapshot
     val wavColor = when (storageUsageEstimate.health) {
@@ -812,7 +827,7 @@ private fun ArchiveSummaryCard(
         shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.fillMaxWidth()
+        modifier = modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier

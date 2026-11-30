@@ -72,7 +72,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -84,7 +87,11 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -101,6 +108,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import com.example.R
 import com.example.audio.AcousticTriggerConfig
 import com.example.audio.AudioCapabilities
+import com.example.audio.AudioInputSource
 import com.example.audio.AudioQuality
 import com.example.audio.BatteryUsageEstimate
 import com.example.audio.GpsTagMode
@@ -123,7 +131,11 @@ import com.example.ui.components.LowCutFilterCard
 import com.example.ui.components.RecordingDurationCard
 import com.example.ui.components.SampleRateSelectorCard
 import com.example.ui.components.ScheduleSettingsCard
+import com.example.ui.tour.LocalTourTargetRegistry
+import com.example.ui.tour.TourTargetId
+import com.example.ui.tour.tourTarget
 import com.example.util.Formatters
+import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -145,6 +157,8 @@ fun RecorderScreen(
     onRecordingDurationChanged: (Int) -> Unit,
     onIntervalChanged: (Int) -> Unit,
     onContinuousNoGapChanged: (Boolean) -> Unit,
+    onSelectedMicChanged: (String) -> Unit,
+    onAudioInputSourceChanged: (AudioInputSource) -> Unit,
     onQualityChanged: (AudioQuality) -> Unit,
     onFileFormatChanged: (RecordingFileFormat) -> Unit,
     onVisualizerModeChanged: (VisualizerMode) -> Unit,
@@ -159,6 +173,7 @@ fun RecorderScreen(
     onOpenAuthorNote: () -> Unit,
     onOpenUpdateDialog: () -> Unit,
     onOpenArchive: () -> Unit,
+    activeTourTarget: TourTargetId? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -281,17 +296,71 @@ fun RecorderScreen(
         }
     }
 
+    val studioScrollState = rememberScrollState()
+    val tourRegistry = LocalTourTargetRegistry.current
+    val density = LocalDensity.current
+    var studioColumnTopInRoot by remember { mutableFloatStateOf(0f) }
+    var studioViewportHeightPx by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(activeTourTarget) {
+        val target = activeTourTarget ?: return@LaunchedEffect
+        if (target.name.startsWith("STUDIO_")) {
+            var rect = tourRegistry?.getBounds(target)
+            var attempts = 0
+            while ((rect == null || studioViewportHeightPx <= 0 || studioScrollState.maxValue == Int.MAX_VALUE) &&
+                attempts < 20
+            ) {
+                delay(25L)
+                rect = tourRegistry?.getBounds(target)
+                attempts++
+            }
+            if (rect != null && studioViewportHeightPx > 0 && studioScrollState.maxValue < Int.MAX_VALUE) {
+                val topPaddingPx = with(density) { 12.dp.toPx() }
+                val edgeMarginPx = with(density) { 8.dp.toPx() }
+                val targetTopInScrollContent = topPaddingPx + (rect.top - studioColumnTopInRoot)
+                val targetBottomInScrollContent = targetTopInScrollContent + rect.height
+                val targetCenterInScrollContent = targetTopInScrollContent + rect.height * 0.5f
+
+                var desiredScroll = (targetCenterInScrollContent - studioViewportHeightPx * 0.42f).toInt()
+                if (rect.height <= studioViewportHeightPx) {
+                    val margin = if (rect.height + 2f * edgeMarginPx <= studioViewportHeightPx) {
+                        edgeMarginPx
+                    } else {
+                        0f
+                    }
+                    val maxScrollToKeepTopVisible =
+                        (targetTopInScrollContent - margin).toInt().coerceAtLeast(0)
+                    val minScrollToKeepBottomVisible =
+                        (targetBottomInScrollContent + margin - studioViewportHeightPx).toInt().coerceAtLeast(0)
+                    desiredScroll = if (minScrollToKeepBottomVisible <= maxScrollToKeepTopVisible) {
+                        desiredScroll.coerceIn(minScrollToKeepBottomVisible, maxScrollToKeepTopVisible)
+                    } else {
+                        maxScrollToKeepTopVisible
+                    }
+                }
+                desiredScroll = desiredScroll.coerceIn(0, studioScrollState.maxValue)
+                studioScrollState.animateScrollTo(desiredScroll)
+            }
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .onSizeChanged { studioViewportHeightPx = it.height }
+            .verticalScroll(studioScrollState)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         contentAlignment = Alignment.TopCenter
     ) {
         Column(
             modifier = Modifier
                 .widthIn(max = 640.dp)
-                .fillMaxWidth(),
+                .fillMaxWidth()
+                .onGloballyPositioned { coords ->
+                    if (coords.isAttached) {
+                        studioColumnTopInRoot = coords.positionInRoot().y
+                    }
+                },
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             val isIdle = recordingState.status == RecordingStatus.IDLE
@@ -300,6 +369,8 @@ fun RecorderScreen(
             val activeVisualizerMode = if (isIdle) settings.visualizerMode else recordingState.visualizerMode
             val activeGpsMode = if (isIdle) settings.gpsTagMode else recordingState.gpsTagMode
             val activeLowCutHz = if (isIdle) settings.lowCutFilterHz else recordingState.lowCutFilterHz
+            val activeMicKey = if (isIdle) settings.selectedMicKey else recordingState.selectedMicKey
+            val activeInputSource = if (isIdle) settings.audioInputSource else recordingState.audioInputSource
             val activeTriggerConfig = (if (isIdle) settings.acousticTrigger else recordingState.triggerConfig)
                 .normalizedForSampleRate(activeQuality.sampleRateHz)
 
@@ -369,7 +440,8 @@ fun RecorderScreen(
                 selectedGpsMode = activeGpsMode,
                 isRecordingActive = !isIdle,
                 onFormatSelected = onFileFormatChanged,
-                onGpsModeSelected = ::handleGpsModeSelected
+                onGpsModeSelected = ::handleGpsModeSelected,
+                modifier = Modifier.tourTarget(TourTargetId.STUDIO_FORMAT_GPS)
             )
 
             if (!hasMicPermission) {
@@ -398,7 +470,8 @@ fun RecorderScreen(
                 triggerConfig = activeTriggerConfig,
                 batteryUsageEstimate = batteryUsageEstimate,
                 storageUsageEstimate = storageUsageEstimate,
-                onVisualizerModeChanged = onVisualizerModeChanged
+                onVisualizerModeChanged = onVisualizerModeChanged,
+                modifier = Modifier.tourTarget(TourTargetId.STUDIO_DISPLAY)
             )
 
             var showBatteryGuardDialog by remember { mutableStateOf(false) }
@@ -492,7 +565,8 @@ fun RecorderScreen(
                     if (justTurnedOn) {
                         showContinuousTurnedOnDialog = true
                     }
-                }
+                },
+                modifier = Modifier.tourTarget(TourTargetId.STUDIO_TRIGGER)
             )
 
             if (showContinuousTurnedOnDialog) {
@@ -530,7 +604,8 @@ fun RecorderScreen(
                 quality = activeQuality,
                 fileFormat = activeFormat,
                 isRecordingActive = !isIdle,
-                onDurationSelected = onRecordingDurationChanged
+                onDurationSelected = onRecordingDurationChanged,
+                modifier = Modifier.tourTarget(TourTargetId.STUDIO_DURATION)
             )
 
             // Setting 2: Recording Interval (5m to 24h)
@@ -540,23 +615,31 @@ fun RecorderScreen(
                 recordingDurationSeconds = recordingState.targetRecordingDurationSeconds,
                 onIntervalSelected = onIntervalChanged,
                 onContinuousNoGapChanged = onContinuousNoGapChanged,
-                isTriggerActive = activeTriggerConfig.enabled
+                isTriggerActive = activeTriggerConfig.enabled,
+                modifier = Modifier.tourTarget(TourTargetId.STUDIO_INTERVAL)
             )
 
             // Setting 3: Recording Schedule (Always, Day Only, Sunrise & Sunset, Specific Time)
             ScheduleSettingsCard(
                 schedule = recordingState.schedule,
-                onScheduleChanged = onScheduleChanged
+                onScheduleChanged = onScheduleChanged,
+                modifier = Modifier.tourTarget(TourTargetId.STUDIO_SCHEDULE)
             )
 
-            // Verified Sampling Rate Options (up to device max)
+            // Verified Sampling Rate Options + Expandable Mic Input Selector
             SampleRateSelectorCard(
                 capabilities = audioCapabilities,
                 selectedQuality = activeQuality,
+                selectedMicKey = activeMicKey,
+                selectedInputSource = activeInputSource,
                 fileFormat = activeFormat,
                 intervalSeconds = recordingState.targetRecordingDurationSeconds,
                 isRecordingActive = !isIdle,
-                onQualitySelected = onQualityChanged
+                onQualitySelected = onQualityChanged,
+                onMicSelected = onSelectedMicChanged,
+                onInputSourceSelected = onAudioInputSourceChanged,
+                onRefreshMicrophones = onProbeCapabilities,
+                modifier = Modifier.tourTarget(TourTargetId.STUDIO_SAMPLING_MIC)
             )
 
             // Latest Completed Segment Toast Strip
@@ -766,12 +849,13 @@ private fun FormatAndGpsSelectorBar(
     selectedGpsMode: GpsTagMode,
     isRecordingActive: Boolean,
     onFormatSelected: (RecordingFileFormat) -> Unit,
-    onGpsModeSelected: (GpsTagMode) -> Unit
+    onGpsModeSelected: (GpsTagMode) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     var gpsMenuExpanded by remember { mutableStateOf(false) }
 
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1028,7 +1112,8 @@ private fun TelemetryCard(
     triggerConfig: AcousticTriggerConfig,
     batteryUsageEstimate: BatteryUsageEstimate,
     storageUsageEstimate: StorageUsageEstimate,
-    onVisualizerModeChanged: (VisualizerMode) -> Unit
+    onVisualizerModeChanged: (VisualizerMode) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val isActive = recordingState.status != RecordingStatus.IDLE
     val isArmedTrigger = recordingState.status == RecordingStatus.ARMED_TRIGGER
@@ -1057,7 +1142,7 @@ private fun TelemetryCard(
         shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .animateContentSize()
     ) {
@@ -1402,7 +1487,9 @@ private fun TransportDeck(
     ) {
         // Primary symmetrical row: [Low-Cut Filter] — [Centered Record/Stop] — [Battery Guard]
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .tourTarget(TourTargetId.STUDIO_WIND_BATTERY),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
@@ -1423,6 +1510,7 @@ private fun TransportDeck(
                 modifier = Modifier
                     .size(96.dp)
                     .scale(buttonScale)
+                    .tourTarget(TourTargetId.STUDIO_RECORD_BUTTON)
             ) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val stroke = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round)

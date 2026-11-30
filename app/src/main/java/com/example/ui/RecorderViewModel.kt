@@ -11,6 +11,7 @@ import com.example.WaveLoopApplication
 import com.example.audio.AcousticTriggerConfig
 import com.example.audio.AudioCapabilities
 import com.example.audio.AudioCapabilityProber
+import com.example.audio.AudioInputSource
 import com.example.audio.AudioPlaybackManager
 import com.example.audio.AudioQuality
 import com.example.audio.BatteryMonitor
@@ -37,6 +38,10 @@ import com.example.data.RecordingRepository
 import com.example.data.RecordingSchedule
 import com.example.data.RecordingsFolderNaming
 import com.example.service.RecordingService
+import com.example.ui.tour.TourTargetId
+import com.example.ui.tour.UiTourCatalog
+import com.example.ui.tour.UiTourNavigator
+import com.example.ui.tour.UiTourState
 import com.example.update.AppUpdateInfo
 import com.example.update.GitHubUpdateChecker
 import com.example.update.UpdateCheckFrequency
@@ -47,6 +52,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -210,6 +217,8 @@ class RecorderViewModel(
 
     private val _updateUiState = MutableStateFlow(UpdateUiState())
     val updateUiState: StateFlow<UpdateUiState> = _updateUiState
+    private val _uiTourState = MutableStateFlow(UiTourState())
+    val uiTourState: StateFlow<UiTourState> = _uiTourState.asStateFlow()
     private var hasRunLaunchUpdateCheck = false
 
     private val inspectedFilePath = MutableStateFlow<String?>(null)
@@ -325,6 +334,11 @@ class RecorderViewModel(
             recordingEngine.syncIdleSettings(initialSettings)
             recordingRepository.refresh()
             storageMonitor.refresh()
+            if (!initialSettings.hasCompletedUiTour &&
+                recordingEngine.state.value.status == RecordingStatus.IDLE
+            ) {
+                _uiTourState.value = UiTourNavigator.start()
+            }
             runLaunchUpdateCheckOnce(initialSettings)
         }
         viewModelScope.launch {
@@ -334,6 +348,9 @@ class RecorderViewModel(
                 .collect { active ->
                     if (active && _updateUiState.value.showUpdateDialog) {
                         _updateUiState.value = _updateUiState.value.copy(showUpdateDialog = false)
+                    }
+                    if (active && _uiTourState.value.isActive) {
+                        _uiTourState.value = UiTourNavigator.skip(_uiTourState.value)
                     }
                 }
         }
@@ -375,6 +392,14 @@ class RecorderViewModel(
                     }
                 }
         }
+        viewModelScope.launch {
+            capabilityProber.deviceChanges.collectLatest {
+                delay(250L)
+                if (recordingEngine.state.value.status == RecordingStatus.IDLE) {
+                    probeAudioCapabilities(announceRateAdjustment = true)
+                }
+            }
+        }
         probeAudioCapabilities()
     }
 
@@ -410,17 +435,27 @@ class RecorderViewModel(
         }
     }
 
-    fun probeAudioCapabilities() {
+    fun probeAudioCapabilities(announceRateAdjustment: Boolean = false) {
         viewModelScope.launch {
             val isActive = recordingEngine.state.value.status != RecordingStatus.IDLE
-            val caps = capabilityProber.probe(isRecordingActive = isActive)
             val currentSettings = preferencesRepository.settingsFlow.first()
+            val caps = capabilityProber.probe(
+                selectedMicKey = currentSettings.selectedMicKey,
+                inputSource = currentSettings.audioInputSource,
+                isRecordingActive = isActive
+            )
             val supportedMatch = caps.supportedRates.any {
                 it.sampleRateHz == currentSettings.quality.sampleRateHz
             }
             if (!supportedMatch && recordingEngine.state.value.status == RecordingStatus.IDLE) {
                 val fallback = caps.closestSupported(currentSettings.quality.sampleRateHz)
                 preferencesRepository.setAudioQuality(fallback)
+                recordingEngine.syncIdleSettings(preferencesRepository.settingsFlow.first())
+                if (announceRateAdjustment) {
+                    val micName = caps.inputDeviceLabel ?: "selected mic"
+                    _transientMessage.value =
+                        "Sampling rate adjusted to ${fallback.shortLabel} for $micName."
+                }
             }
         }
     }
@@ -518,6 +553,30 @@ class RecorderViewModel(
         viewModelScope.launch {
             preferencesRepository.setAudioQuality(quality)
             recordingEngine.syncIdleSettings(preferencesRepository.settingsFlow.first())
+        }
+    }
+
+    fun setSelectedMicKey(micKey: String) {
+        if (recordingEngine.state.value.status != RecordingStatus.IDLE) {
+            _transientMessage.value = "Stop recording to switch microphone."
+            return
+        }
+        viewModelScope.launch {
+            preferencesRepository.setSelectedMicKey(micKey)
+            recordingEngine.syncIdleSettings(preferencesRepository.settingsFlow.first())
+            probeAudioCapabilities(announceRateAdjustment = true)
+        }
+    }
+
+    fun setAudioInputSource(source: AudioInputSource) {
+        if (recordingEngine.state.value.status != RecordingStatus.IDLE) {
+            _transientMessage.value = "Stop recording to change input processing mode."
+            return
+        }
+        viewModelScope.launch {
+            preferencesRepository.setAudioInputSource(source)
+            recordingEngine.syncIdleSettings(preferencesRepository.settingsFlow.first())
+            probeAudioCapabilities(announceRateAdjustment = true)
         }
     }
 
@@ -789,7 +848,7 @@ class RecorderViewModel(
             is UpdateCheckResult.UpdateAvailable -> {
                 preferencesRepository.setLastUpdateCheckMs(result.checkedAtMs)
                 if (!result.isSkipped) {
-                    val canShowPopup = !isSessionActiveForUpdate()
+                    val canShowPopup = !isSessionActiveForUpdate() && !_uiTourState.value.isActive
                     _updateUiState.value = _updateUiState.value.copy(
                         availableUpdate = result.update,
                         showUpdateDialog = canShowPopup,
@@ -910,6 +969,34 @@ class RecorderViewModel(
             availableUpdate = null,
             statusMessage = "Skipped $tagName"
         )
+    }
+
+    fun startUiTour() {
+        if (_updateUiState.value.showUpdateDialog) {
+            _updateUiState.value = _updateUiState.value.copy(showUpdateDialog = false)
+        }
+        _uiTourState.value = UiTourNavigator.start()
+    }
+
+    fun nextUiTourStep() {
+        val updated = UiTourNavigator.next(_uiTourState.value)
+        _uiTourState.value = updated
+        if (!updated.isActive) {
+            viewModelScope.launch {
+                preferencesRepository.setHasCompletedUiTour(true)
+            }
+        }
+    }
+
+    fun previousUiTourStep() {
+        _uiTourState.value = UiTourNavigator.previous(_uiTourState.value)
+    }
+
+    fun finishOrSkipUiTour() {
+        _uiTourState.value = UiTourNavigator.skip(_uiTourState.value)
+        viewModelScope.launch {
+            preferencesRepository.setHasCompletedUiTour(true)
+        }
     }
 
     fun clearTransientMessage() {

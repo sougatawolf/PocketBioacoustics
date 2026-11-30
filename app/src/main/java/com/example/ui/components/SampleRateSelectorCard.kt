@@ -1,6 +1,11 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -31,6 +36,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -44,6 +53,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.audio.AudioCapabilities
+import com.example.audio.AudioInputSource
 import com.example.audio.AudioQuality
 import com.example.audio.RecordingFileFormat
 import com.example.util.Formatters
@@ -52,14 +62,20 @@ import com.example.util.Formatters
 fun SampleRateSelectorCard(
     capabilities: AudioCapabilities,
     selectedQuality: AudioQuality,
+    selectedMicKey: String,
+    selectedInputSource: AudioInputSource,
     fileFormat: RecordingFileFormat = RecordingFileFormat.WAV,
     intervalSeconds: Int,
     isRecordingActive: Boolean,
     onQualitySelected: (AudioQuality) -> Unit,
+    onMicSelected: (String) -> Unit,
+    onInputSourceSelected: (AudioInputSource) -> Unit,
+    onRefreshMicrophones: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val coverage = AudioQuality.cumulativeCoverageFor(selectedQuality.sampleRateHz)
     val selectedSpec = coverage.selectedSpec
+    var micOptionsExpanded by rememberSaveable { mutableStateOf(false) }
 
     Surface(
         modifier = modifier
@@ -95,16 +111,13 @@ fun SampleRateSelectorCard(
                         )
                     }
                     Spacer(modifier = Modifier.height(2.dp))
-                    val subtitle = buildString {
-                        if (capabilities.isProbing) {
-                            append("Verifying microphone sample rates...")
-                        } else {
-                            val devicePrefix = capabilities.inputDeviceLabel?.let { "$it • " } ?: ""
-                            val mbPerMin = Formatters.formatFileSize(
-                                selectedQuality.estimateSegmentBytes(60, fileFormat)
-                            )
-                            append("${devicePrefix}~$mbPerMin / min ${fileFormat.label}")
-                        }
+                    val subtitle = if (capabilities.isProbing) {
+                        "Verifying microphone sample rates..."
+                    } else {
+                        val mbPerMin = Formatters.formatFileSize(
+                            selectedQuality.estimateSegmentBytes(60, fileFormat)
+                        )
+                        "~$mbPerMin / min ${fileFormat.label}"
                     }
                     Text(
                         text = subtitle,
@@ -162,6 +175,35 @@ fun SampleRateSelectorCard(
                             )
                         }
                     }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            MicrophoneCompactButton(
+                capabilities = capabilities,
+                selectedMicKey = selectedMicKey,
+                selectedInputSource = selectedInputSource,
+                expanded = micOptionsExpanded,
+                onToggleExpand = { micOptionsExpanded = !micOptionsExpanded }
+            )
+
+            AnimatedVisibility(
+                visible = micOptionsExpanded,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Column {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    MicrophoneOptionsDrawer(
+                        capabilities = capabilities,
+                        selectedMicKey = selectedMicKey,
+                        selectedInputSource = selectedInputSource,
+                        isRecordingActive = isRecordingActive,
+                        onMicSelected = onMicSelected,
+                        onInputSourceSelected = onInputSourceSelected,
+                        onRefreshMicrophones = onRefreshMicrophones
+                    )
                 }
             }
 

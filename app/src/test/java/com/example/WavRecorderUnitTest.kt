@@ -7,6 +7,7 @@ import com.example.audio.AiffFormat
 import com.example.audio.AlacFileWriter
 import com.example.audio.AlacFormat
 import com.example.audio.AudioCapabilities
+import com.example.audio.AudioInputSource
 import com.example.audio.AudioMetadataParser
 import com.example.audio.AudioQuality
 import com.example.audio.AudioSegmentWriterFactory
@@ -17,6 +18,8 @@ import com.example.audio.FlacFormat
 import com.example.audio.GpsCoordinate
 import com.example.audio.GpsTagMode
 import com.example.audio.LowCutFilter
+import com.example.audio.MicrophoneDescriptorHelper
+import com.example.audio.MicrophoneOption
 import com.example.audio.PcmRingBuffer
 import com.example.audio.RecordingFileFormat
 import com.example.audio.RecordingVisualizationExtractor
@@ -33,6 +36,10 @@ import com.example.data.RecorderSettings
 import com.example.data.RecordingSchedule
 import com.example.data.RecordingsFolderNaming
 import com.example.data.ScheduleMode
+import com.example.ui.tour.TourTargetId
+import com.example.ui.tour.TourTier
+import com.example.ui.tour.UiTourCatalog
+import com.example.ui.tour.UiTourNavigator
 import com.example.update.GitHubReleaseParser
 import com.example.update.UpdateCheckFrequency
 import com.example.util.Formatters
@@ -984,5 +991,159 @@ class WavRecorderUnitTest {
             "dawn_chorus_01",
             RecordingsFolderNaming.sanitizeRecordingBaseName("dawn:chorus/01.flac")
         )
+    }
+
+    @Test
+    fun microphoneDescriptorHelper_classifiesBuiltInCapsulesAndFiltersRatesPerMic() {
+        // Role classification by address/product tokens
+        assertEquals(
+            "Main Mic (Bottom)",
+            MicrophoneDescriptorHelper.classifyBuiltInRole(
+                address = "bottom",
+                productName = null,
+                positionY = null,
+                positionZ = null,
+                allBuiltInYPositions = emptyList(),
+                indexAmongBuiltIns = 0,
+                totalBuiltIns = 2
+            )
+        )
+        assertEquals(
+            "Top / Noise-Cancelling Mic",
+            MicrophoneDescriptorHelper.classifyBuiltInRole(
+                address = "top_anc",
+                productName = null,
+                positionY = null,
+                positionZ = null,
+                allBuiltInYPositions = emptyList(),
+                indexAmongBuiltIns = 1,
+                totalBuiltIns = 2
+            )
+        )
+        assertEquals(
+            "Rear / Camera Mic",
+            MicrophoneDescriptorHelper.classifyBuiltInRole(
+                address = "back_mic",
+                productName = null,
+                positionY = null,
+                positionZ = null,
+                allBuiltInYPositions = emptyList(),
+                indexAmongBuiltIns = 2,
+                totalBuiltIns = 3
+            )
+        )
+
+        // Coordinate-based fallback when addresses are opaque (e.g. "0", "1")
+        val yPositions = listOf(-0.07f, 0.07f)
+        assertEquals(
+            "Main Mic (Bottom)",
+            MicrophoneDescriptorHelper.classifyBuiltInRole(
+                address = "0",
+                productName = null,
+                positionY = -0.07f,
+                positionZ = 0f,
+                allBuiltInYPositions = yPositions,
+                indexAmongBuiltIns = 0,
+                totalBuiltIns = 2
+            )
+        )
+        assertEquals(
+            "Top / Noise-Cancelling Mic",
+            MicrophoneDescriptorHelper.classifyBuiltInRole(
+                address = "1",
+                productName = null,
+                positionY = 0.07f,
+                positionZ = 0f,
+                allBuiltInYPositions = yPositions,
+                indexAmongBuiltIns = 1,
+                totalBuiltIns = 2
+            )
+        )
+
+        // Stable key determinism & duplicate disambiguation
+        assertEquals(
+            "15|bottom|Pixel Mic",
+            MicrophoneDescriptorHelper.buildStableKey(15, " bottom ", " Pixel Mic ", duplicateOrdinal = 0)
+        )
+        assertEquals(
+            "15|bottom|Pixel Mic#1",
+            MicrophoneDescriptorHelper.buildStableKey(15, "bottom", "Pixel Mic", duplicateOrdinal = 1)
+        )
+
+        // Per-mic sample rate gating:
+        // 1) Top/NC built-in mic capped at 48 kHz excludes 96/192/320 kHz even if another USB mic is plugged in
+        val topMicRates = listOf(16000, 44100, 48000)
+        assertTrue(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(8000, topMicRates))
+        assertTrue(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(48000, topMicRates))
+        assertFalse(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(96000, topMicRates))
+        assertFalse(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(192000, topMicRates))
+
+        // 2) Bluetooth SCO mic capped at 16 kHz excludes 44.1/48/96 kHz
+        val btScoRates = listOf(8000, 16000)
+        assertTrue(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(16000, btScoRates))
+        assertFalse(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(44100, btScoRates))
+        assertFalse(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(48000, btScoRates))
+
+        // 3) 192 kHz USB ultrasonic mic permits up to 192 kHz and blocks 320 kHz
+        val usbMicRates = listOf(44100, 48000, 96000, 192000)
+        assertTrue(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(192000, usbMicRates))
+        assertFalse(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(320000, usbMicRates))
+
+        // 4) Empty reported list (AudioFlinger flexible HAL) allows candidate probing
+        assertTrue(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(96000, emptyList()))
+
+        // Snap quality down cleanly when switching from 192 kHz USB mic to 48 kHz built-in mic
+        val builtInCaps = AudioCapabilities(
+            supportedRates = listOf(8000, 12000, 16000, 24000, 44100, 48000).map { AudioQuality(it) },
+            maxSampleRateHz = 48000,
+            isHardwareVerified = true,
+            isProbing = false
+        )
+        assertEquals(48000, builtInCaps.closestSupported(192000).sampleRateHz)
+        assertEquals(AudioInputSource.UNPROCESSED, AudioInputSource.fromStoredName("UNPROCESSED"))
+        assertEquals(AudioInputSource.MIC, AudioInputSource.fromStoredName("UNKNOWN_VALUE"))
+        assertEquals("auto", MicrophoneOption.KEY_AUTO)
+    }
+
+    @Test
+    fun uiTourCatalog_andNavigator_progressesBasicToAdvancedAcrossBothTabs() {
+        val steps = UiTourCatalog.steps
+        assertEquals(11, steps.size)
+        assertEquals(TourTargetId.STUDIO_RECORD_BUTTON, steps.first().targetId)
+        assertEquals(TourTier.BASIC, steps.first().tier)
+        assertEquals(UiTourCatalog.ROUTE_STUDIO, steps.first().route)
+        assertEquals(TourTargetId.ARCHIVE_INSPECTOR, steps.last().targetId)
+        assertEquals(UiTourCatalog.ROUTE_ARCHIVE, steps.last().route)
+
+        // Studio steps precede Recordings tab steps; Studio progresses strictly Basic -> Intermediate -> Advanced
+        val studioTiers = steps.filter { it.route == UiTourCatalog.ROUTE_STUDIO }.map { it.tier.ordinal }
+        assertEquals(studioTiers.sorted(), studioTiers)
+        assertTrue(steps.any { it.route == UiTourCatalog.ROUTE_ARCHIVE })
+
+        var state = UiTourNavigator.start()
+        assertTrue(state.isActive)
+        assertTrue(state.isFirstStep)
+        assertFalse(state.isLastStep)
+        assertEquals(0, state.currentStepIndex)
+
+        state = UiTourNavigator.next(state)
+        assertEquals(1, state.currentStepIndex)
+        assertFalse(state.isFirstStep)
+
+        state = UiTourNavigator.previous(state)
+        assertEquals(0, state.currentStepIndex)
+
+        // Advance to end and verify finishing deactivates the tour
+        repeat(steps.size - 1) {
+            state = UiTourNavigator.next(state)
+        }
+        assertTrue(state.isLastStep)
+        assertTrue(state.isActive)
+        state = UiTourNavigator.next(state)
+        assertFalse(state.isActive)
+
+        // Skip from middle immediately ends tour
+        val mid = UiTourNavigator.next(UiTourNavigator.start())
+        assertFalse(UiTourNavigator.skip(mid).isActive)
     }
 }

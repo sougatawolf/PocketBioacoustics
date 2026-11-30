@@ -30,6 +30,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,6 +54,9 @@ import com.example.ui.components.AuthorNoteLeftDialog
 import com.example.ui.components.UpdateAvailableDialog
 import com.example.ui.screens.ArchiveScreen
 import com.example.ui.screens.RecorderScreen
+import com.example.ui.tour.LocalTourTargetRegistry
+import com.example.ui.tour.SpotlightTourOverlay
+import com.example.ui.tour.TourTargetRegistry
 
 const val ROUTE_STUDIO = "studio"
 const val ROUTE_ARCHIVE = "archive"
@@ -76,8 +80,10 @@ fun WaveLoopAppShell(
     val playbackInspectorState by viewModel.playbackInspectorState.collectAsStateWithLifecycle()
     val transientMessage by viewModel.transientMessage.collectAsStateWithLifecycle()
     val updateUiState by viewModel.updateUiState.collectAsStateWithLifecycle()
+    val uiTourState by viewModel.uiTourState.collectAsStateWithLifecycle()
 
     var showAuthorNoteDialog by rememberSaveable { mutableStateOf(false) }
+    val tourTargetRegistry = remember { TourTargetRegistry() }
 
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -105,6 +111,14 @@ fun WaveLoopAppShell(
         }
     }
 
+    LaunchedEffect(uiTourState.isActive, uiTourState.currentStep?.route) {
+        val targetRoute = uiTourState.currentStep?.route ?: return@LaunchedEffect
+        if (uiTourState.isActive && currentRoute != targetRoute) {
+            navigateTo(targetRoute)
+        }
+    }
+
+    CompositionLocalProvider(LocalTourTargetRegistry provides tourTargetRegistry) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useNavigationRail = maxWidth >= 600.dp
 
@@ -242,6 +256,8 @@ fun WaveLoopAppShell(
                                 onRecordingDurationChanged = viewModel::setRecordingDurationSeconds,
                                 onIntervalChanged = viewModel::setIntervalSeconds,
                                 onContinuousNoGapChanged = viewModel::setContinuousNoGap,
+                                onSelectedMicChanged = viewModel::setSelectedMicKey,
+                                onAudioInputSourceChanged = viewModel::setAudioInputSource,
                                 onQualityChanged = viewModel::setAudioQuality,
                                 onFileFormatChanged = viewModel::setFileFormat,
                                 onVisualizerModeChanged = viewModel::setVisualizerMode,
@@ -255,7 +271,8 @@ fun WaveLoopAppShell(
                                 updateUiState = updateUiState,
                                 onOpenAuthorNote = { showAuthorNoteDialog = true },
                                 onOpenUpdateDialog = viewModel::openUpdateDialog,
-                                onOpenArchive = { navigateTo(ROUTE_ARCHIVE) }
+                                onOpenArchive = { navigateTo(ROUTE_ARCHIVE) },
+                                activeTourTarget = uiTourState.currentStep?.targetId
                             )
                         }
                         composable(ROUTE_ARCHIVE) {
@@ -283,7 +300,8 @@ fun WaveLoopAppShell(
                                 onRenameRecording = viewModel::renameRecording,
                                 onDeleteRecording = viewModel::deleteRecording,
                                 onExportRecording = viewModel::exportRecording,
-                                onGoToStudio = { navigateTo(ROUTE_STUDIO) }
+                                onGoToStudio = { navigateTo(ROUTE_STUDIO) },
+                                activeTourTarget = uiTourState.currentStep?.targetId
                             )
                         }
                     }
@@ -296,6 +314,10 @@ fun WaveLoopAppShell(
             updateUiState = updateUiState,
             isRecordingActive = recordingState.status != RecordingStatus.IDLE,
             onDismiss = { showAuthorNoteDialog = false },
+            onStartUiTour = {
+                showAuthorNoteDialog = false
+                viewModel.startUiTour()
+            },
             onCheckUpdatesNow = viewModel::checkForUpdatesManual,
             onViewUpdatePopup = {
                 showAuthorNoteDialog = false
@@ -329,5 +351,14 @@ fun WaveLoopAppShell(
                 onSkipVersion = { viewModel.skipUpdateVersion(availableUpdate.tagName) }
             )
         }
+
+        SpotlightTourOverlay(
+            tourState = uiTourState,
+            registry = tourTargetRegistry,
+            onNext = viewModel::nextUiTourStep,
+            onPrevious = viewModel::previousUiTourStep,
+            onSkip = viewModel::finishOrSkipUiTour
+        )
+    }
     }
 }

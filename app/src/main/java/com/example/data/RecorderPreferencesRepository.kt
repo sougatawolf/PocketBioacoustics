@@ -12,9 +12,11 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.R
 import com.example.audio.AcousticTriggerConfig
+import com.example.audio.AudioInputSource
 import com.example.audio.AudioQuality
 import com.example.audio.GpsTagMode
 import com.example.audio.LowCutFilter
+import com.example.audio.MicrophoneOption
 import com.example.audio.RecordingFileFormat
 import com.example.audio.VisualizerMode
 import com.example.update.UpdateCheckFrequency
@@ -43,7 +45,10 @@ data class RecorderSettings(
     val skippedUpdateTag: String = "",
     val lastUpdateCheckMs: Long = 0L,
     val customRecordingsTreeUri: String? = null,
-    val customRecordingsFolderLabel: String? = null
+    val customRecordingsFolderLabel: String? = null,
+    val selectedMicKey: String = MicrophoneOption.KEY_AUTO,
+    val audioInputSource: AudioInputSource = AudioInputSource.MIC,
+    val hasCompletedUiTour: Boolean = false
 ) {
     val totalCycleSeconds: Int
         get() = if (continuousNoGap) {
@@ -112,6 +117,9 @@ class RecorderPreferencesRepository(private val context: Context) {
         val LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
         val CUSTOM_RECORDINGS_TREE_URI = stringPreferencesKey("custom_recordings_tree_uri")
         val CUSTOM_RECORDINGS_FOLDER_LABEL = stringPreferencesKey("custom_recordings_folder_label")
+        val SELECTED_MIC_KEY = stringPreferencesKey("selected_mic_key")
+        val AUDIO_INPUT_SOURCE = stringPreferencesKey("audio_input_source")
+        val HAS_COMPLETED_UI_TOUR = booleanPreferencesKey("has_completed_ui_tour")
     }
 
     val settingsFlow: Flow<RecorderSettings> = context.recorderDataStore.data.map { prefs ->
@@ -199,6 +207,10 @@ class RecorderPreferencesRepository(private val context: Context) {
         val lastUpdateCheckMs = prefs[Keys.LAST_UPDATE_CHECK_MS] ?: 0L
         val customRecordingsTreeUri = prefs[Keys.CUSTOM_RECORDINGS_TREE_URI]?.takeIf { it.isNotBlank() }
         val customRecordingsFolderLabel = prefs[Keys.CUSTOM_RECORDINGS_FOLDER_LABEL]?.takeIf { it.isNotBlank() }
+        val selectedMicKey = prefs[Keys.SELECTED_MIC_KEY]?.takeIf { it.isNotBlank() }
+            ?: MicrophoneOption.KEY_AUTO
+        val audioInputSource = AudioInputSource.fromStoredName(prefs[Keys.AUDIO_INPUT_SOURCE])
+        val hasCompletedUiTour = prefs[Keys.HAS_COMPLETED_UI_TOUR] ?: false
 
         RecorderSettings(
             intervalSeconds = clampedInterval,
@@ -218,7 +230,10 @@ class RecorderPreferencesRepository(private val context: Context) {
             skippedUpdateTag = skippedUpdateTag,
             lastUpdateCheckMs = lastUpdateCheckMs,
             customRecordingsTreeUri = customRecordingsTreeUri,
-            customRecordingsFolderLabel = customRecordingsFolderLabel
+            customRecordingsFolderLabel = customRecordingsFolderLabel,
+            selectedMicKey = selectedMicKey,
+            audioInputSource = audioInputSource,
+            hasCompletedUiTour = hasCompletedUiTour
         )
     }
 
@@ -362,6 +377,25 @@ class RecorderPreferencesRepository(private val context: Context) {
                     prefs[Keys.CUSTOM_RECORDINGS_FOLDER_LABEL] = cleanLabel
                 }
             }
+        }
+    }
+
+    suspend fun setSelectedMicKey(micKey: String) {
+        val cleanKey = micKey.trim().ifEmpty { MicrophoneOption.KEY_AUTO }
+        context.recorderDataStore.edit { prefs ->
+            prefs[Keys.SELECTED_MIC_KEY] = cleanKey
+        }
+    }
+
+    suspend fun setAudioInputSource(source: AudioInputSource) {
+        context.recorderDataStore.edit { prefs ->
+            prefs[Keys.AUDIO_INPUT_SOURCE] = source.name
+        }
+    }
+
+    suspend fun setHasCompletedUiTour(completed: Boolean) {
+        context.recorderDataStore.edit { prefs ->
+            prefs[Keys.HAS_COMPLETED_UI_TOUR] = completed
         }
     }
 }

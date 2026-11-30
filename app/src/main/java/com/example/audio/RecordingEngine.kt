@@ -64,6 +64,9 @@ data class RecordingState(
     val triggerBandLevelDb: Float = MIN_DB,
     val triggerSilenceElapsedMs: Long = 0L,
     val triggerPreRecordBufferedMs: Long = 0L,
+    val selectedMicKey: String = MicrophoneOption.KEY_AUTO,
+    val selectedMicLabel: String? = null,
+    val audioInputSource: AudioInputSource = AudioInputSource.MIC,
     val errorMessage: String? = null
 ) {
     val triggerAutoStopRemainingMs: Long
@@ -104,7 +107,8 @@ data class RecordingState(
 class RecordingEngine(
     private val recordingRepository: RecordingRepository,
     private val batteryMonitor: BatteryMonitor,
-    private val gpsTagManager: GpsTagManager
+    private val gpsTagManager: GpsTagManager,
+    private val capabilityProber: AudioCapabilityProber
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -160,6 +164,12 @@ class RecordingEngine(
     private var liveTriggerConfig = AcousticTriggerConfig()
 
     @Volatile
+    private var liveSelectedMicKey = MicrophoneOption.KEY_AUTO
+
+    @Volatile
+    private var liveAudioInputSource = AudioInputSource.MIC
+
+    @Volatile
     private var sessionGpsCoordinate: GpsCoordinate? = null
 
     private val sessionGpsLock = Any()
@@ -184,6 +194,8 @@ class RecordingEngine(
         liveGpsTagMode = settings.gpsTagMode
         liveLowCutFilterHz = settings.lowCutFilterHz
         liveTriggerConfig = settings.acousticTrigger.normalizedForSampleRate(settings.quality.sampleRateHz)
+        liveSelectedMicKey = settings.selectedMicKey
+        liveAudioInputSource = settings.audioInputSource
         hasLiveOverrides = true
         if (_state.value.status == RecordingStatus.IDLE) {
             _state.value = _state.value.copy(
@@ -198,7 +210,10 @@ class RecordingEngine(
                 visualizerMode = settings.visualizerMode,
                 gpsTagMode = settings.gpsTagMode,
                 lowCutFilterHz = settings.lowCutFilterHz,
-                triggerConfig = liveTriggerConfig
+                triggerConfig = liveTriggerConfig,
+                selectedMicKey = settings.selectedMicKey,
+                selectedMicLabel = capabilityProber.resolveMicDisplayLabel(settings.selectedMicKey),
+                audioInputSource = settings.audioInputSource
             )
         } else {
             _state.value = _state.value.copy(
@@ -323,6 +338,8 @@ class RecordingEngine(
                 liveGpsTagMode = settings.gpsTagMode
                 liveLowCutFilterHz = settings.lowCutFilterHz
                 liveTriggerConfig = settings.acousticTrigger.normalizedForSampleRate(settings.quality.sampleRateHz)
+                liveSelectedMicKey = settings.selectedMicKey
+                liveAudioInputSource = settings.audioInputSource
                 hasLiveOverrides = true
             }
 
@@ -341,6 +358,9 @@ class RecordingEngine(
             val sessionQuality = activeQuality
             val sessionFormat = activeFileFormat
             val sessionGpsMode = liveGpsTagMode
+            val sessionMicKey = liveSelectedMicKey
+            val sessionInputSource = liveAudioInputSource
+            val sessionMicLabel = capabilityProber.resolveMicDisplayLabel(sessionMicKey)
             val sessionTriggerCfg = liveTriggerConfig.normalizedForSampleRate(sessionQuality.sampleRateHz)
             liveTriggerConfig = sessionTriggerCfg
             if (sessionTriggerCfg.enabled) {
@@ -388,7 +408,10 @@ class RecordingEngine(
                 gpsTagMode = sessionGpsMode,
                 isAcquiringGps = sessionGpsMode == GpsTagMode.ONE_TIME && !sessionTriggerCfg.enabled,
                 lowCutFilterHz = liveLowCutFilterHz,
-                triggerConfig = sessionTriggerCfg
+                triggerConfig = sessionTriggerCfg,
+                selectedMicKey = sessionMicKey,
+                selectedMicLabel = sessionMicLabel,
+                audioInputSource = sessionInputSource
             )
 
             if (sessionGpsMode == GpsTagMode.ONE_TIME) {
@@ -396,7 +419,7 @@ class RecordingEngine(
             }
 
             val thread = Thread({
-                runCaptureLoop(sessionQuality, sessionFormat)
+                runCaptureLoop(sessionQuality, sessionFormat, sessionMicKey, sessionInputSource)
             }, "WaveLoop-AudioCapture")
             captureThread = thread
             thread.start()
@@ -527,7 +550,58 @@ class RecordingEngine(
     }
 
     @SuppressLint("MissingPermission")
-    private fun runCaptureLoop(quality: AudioQuality, fileFormat: RecordingFileFormat) {
+    private fun createConfiguredAudioRecord(
+        quality: AudioQuality,
+        bufferSizeBytes: Int,
+        micKey: String,
+        inputSource: AudioInputSource
+    ): AudioRecord? {
+        val preferredDevice = capabilityProber.findPreferredInputDevice(micKey)
+        val primarySource = capabilityProber.resolveEffectiveAudioSource(inputSource)
+        val candidateSources = if (primarySource == MediaRecorder.AudioSource.UNPROCESSED) {
+            listOf(
+                MediaRecorder.AudioSource.UNPROCESSED,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                MediaRecorder.AudioSource.MIC
+            )
+        } else {
+            listOf(primarySource, MediaRecorder.AudioSource.MIC).distinct()
+        }
+
+        for (source in candidateSources) {
+            var candidate: AudioRecord? = null
+            try {
+                candidate = AudioRecord(
+                    source,
+                    quality.sampleRateHz,
+                    quality.channelConfig,
+                    quality.audioEncoding,
+                    bufferSizeBytes
+                )
+                if (preferredDevice != null) {
+                    candidate.setPreferredDevice(preferredDevice)
+                }
+                if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+                    return candidate
+                }
+                candidate.release()
+            } catch (_: Exception) {
+                try {
+                    candidate?.release()
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return null
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun runCaptureLoop(
+        quality: AudioQuality,
+        fileFormat: RecordingFileFormat,
+        micKey: String,
+        inputSource: AudioInputSource
+    ) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
 
         val minBuf = AudioRecord.getMinBufferSize(
@@ -553,19 +627,18 @@ class RecordingEngine(
         var writer: AudioSegmentWriter? = null
 
         try {
-            audioRecord = AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                quality.sampleRateHz,
-                quality.channelConfig,
-                quality.audioEncoding,
-                audioRecordBufferSize
+            audioRecord = createConfiguredAudioRecord(
+                quality = quality,
+                bufferSizeBytes = audioRecordBufferSize,
+                micKey = micKey,
+                inputSource = inputSource
             )
 
-            if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
+            if (audioRecord == null || audioRecord.state != AudioRecord.STATE_INITIALIZED) {
                 captureRunning = false
                 _state.value = _state.value.copy(
                     status = RecordingStatus.IDLE,
-                    errorMessage = "Could not initialize microphone hardware."
+                    errorMessage = "Could not initialize selected microphone hardware."
                 )
                 return
             }
@@ -1228,6 +1301,9 @@ class RecordingEngine(
                 gpsTagMode = liveGpsTagMode,
                 lowCutFilterHz = liveLowCutFilterHz,
                 triggerConfig = liveTriggerConfig.normalizedForSampleRate(activeQuality.sampleRateHz),
+                selectedMicKey = liveSelectedMicKey,
+                selectedMicLabel = capabilityProber.resolveMicDisplayLabel(liveSelectedMicKey),
+                audioInputSource = liveAudioInputSource,
                 lastCompletedSegmentName = lastCompletedName,
                 lastCompletedSegmentDurationMs = lastCompletedDur
             )

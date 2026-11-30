@@ -36,6 +36,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -65,6 +66,7 @@ fun AuthorNoteLeftDialog(
     updateUiState: UpdateUiState,
     isRecordingActive: Boolean,
     onDismiss: () -> Unit,
+    onStartUiTour: () -> Unit,
     onCheckUpdatesNow: () -> Unit,
     onViewUpdatePopup: () -> Unit,
     modifier: Modifier = Modifier
@@ -278,6 +280,27 @@ fun AuthorNoteLeftDialog(
                                 } else {
                                     MaterialTheme.colorScheme.tertiary
                                 }
+                            )
+                        }
+
+                        FilledTonalButton(
+                            onClick = onStartUiTour,
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .testTag("author_note_ui_tour_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Explore,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = stringResource(R.string.user_interface_tour),
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
                             )
                         }
 
