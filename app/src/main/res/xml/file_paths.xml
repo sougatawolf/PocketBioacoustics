@@ -3,7 +3,13 @@
     <external-files-path
         name="external_recordings"
         path="Music/WaveLoop/" />
+    <external-files-path
+        name="external_pocket_recordings"
+        path="Music/PocketBioacoustics/" />
     <files-path
         name="internal_recordings"
         path="WaveLoop/" />
+    <cache-path
+        name="inspect_cache"
+        path="recording_inspect_cache/" />
 </paths>

@@ -264,7 +264,15 @@ fun WaveLoopAppShell(
                                 playbackState = playbackState,
                                 playbackInspectorState = playbackInspectorState,
                                 storageUsageEstimate = storageUsageEstimate,
+                                isRecordingActive = recordingState.status != RecordingStatus.IDLE,
                                 onRefresh = viewModel::refreshRecordings,
+                                onSelectCustomFolder = { uri ->
+                                    viewModel.selectCustomRecordingsFolder(context, uri)
+                                },
+                                onResetDefaultFolder = viewModel::resetRecordingsFolderToDefault,
+                                onBlockedFolderChange = {
+                                    viewModel.showMessage("Stop recording before changing the save folder.")
+                                },
                                 onSearchQueryChange = viewModel::updateSearchQuery,
                                 onSortOrderChange = viewModel::updateSortOrder,
                                 onInspectRecording = viewModel::inspectRecording,

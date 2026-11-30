@@ -29,4 +29,8 @@
     <string name="author_note_p2">PocketBioacoustics was built to change that. It turns an Android phone into a bioacoustic recorder with features such as acoustic triggering, pre-recording capture, autonomous scheduling, lossless recording, GPS tagging, and live spectrograms, making wildlife sound recording more accessible to everyone.</string>
     <string name="author_note_p3">My hope is simple: make background wildlife recording easy, affordable, and accessible so that more people can listen to nature, collect data, and engage with the fascinating world of bioacoustics.</string>
     <string name="author_note_closing">🌿 Happy soundscape exploring. Every sound tells a story. Start listening. 🎙️</string>
+    <string name="archive_save_folder_label">SAVE FOLDER</string>
+    <string name="archive_change_folder_button">Change</string>
+    <string name="archive_reset_folder_button">Default</string>
+    <string name="empty_archive_reinstall_hint">Recordings stay safe on your device if you uninstall. After reinstalling, tap Change and select Recordings/PocketBioacoustics to reload older files.</string>
 </resources>

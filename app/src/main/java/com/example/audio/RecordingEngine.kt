@@ -351,6 +351,7 @@ class RecordingEngine(
                 sessionGpsCoordinate = null
                 pendingOneTimeTaggedFiles.clear()
             }
+            recordingRepository.clearSessionStagingMappings()
             batteryMonitor.markSessionStart()
             paused = false
             manualSplitRequested = false
@@ -596,12 +597,13 @@ class RecordingEngine(
                 val activeWriter = writer ?: return false
                 writer = null
                 val finishedFile = activeWriter.file
+                val finishedFormat = activeWriter.format
                 val finishedBytes = activeWriter.pcmBytesWritten
                 activeWriter.close()
                 return if (finishedBytes > 0L) {
                     completedSegments++
                     val finishedDurationMs = (finishedBytes * 1000L) / quality.bytesPerSecond
-                    onSegmentCompleted(finishedFile, finishedDurationMs)
+                    onSegmentCompleted(finishedFile, finishedFormat, finishedDurationMs)
                     true
                 } else {
                     try {
@@ -1177,9 +1179,22 @@ class RecordingEngine(
             }
             batteryMonitor.clearSessionStart()
 
-            try {
-                writer?.close()
-            } catch (_: Exception) {
+            val lingeringWriter = writer
+            writer = null
+            if (lingeringWriter != null) {
+                try {
+                    lingeringWriter.close()
+                } catch (_: Exception) {
+                }
+                if (lingeringWriter.pcmBytesWritten > 0L) {
+                    val lingeringDur = (lingeringWriter.pcmBytesWritten * 1000L) / quality.bytesPerSecond
+                    onSegmentCompleted(lingeringWriter.file, lingeringWriter.format, lingeringDur)
+                } else {
+                    try {
+                        lingeringWriter.file.delete()
+                    } catch (_: Exception) {
+                    }
+                }
             }
 
             try {
@@ -1219,13 +1234,20 @@ class RecordingEngine(
         }
     }
 
-    private fun onSegmentCompleted(file: File, durationMs: Long) {
+    private fun onSegmentCompleted(
+        stagingFile: File,
+        format: RecordingFileFormat,
+        durationMs: Long
+    ) {
         _state.value = _state.value.copy(
-            lastCompletedSegmentName = file.name,
+            lastCompletedSegmentName = stagingFile.name,
             lastCompletedSegmentDurationMs = durationMs
         )
-        scope.launch {
-            recordingRepository.refresh(activeRecordingPath = null)
+        recordingRepository.enqueuePublishCompletedSegment(stagingFile, format) { result ->
+            _state.value = _state.value.copy(
+                lastCompletedSegmentName = result.fileName,
+                errorMessage = result.fallbackNotice ?: _state.value.errorMessage
+            )
         }
     }
 

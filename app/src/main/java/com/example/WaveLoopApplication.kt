@@ -49,7 +49,7 @@ class WaveLoopApplication : Application() {
         storageMonitor = StorageMonitor(recordingRepository)
         gpsTagManager = GpsTagManager(this)
         recordingEngine = RecordingEngine(recordingRepository, batteryMonitor, gpsTagManager)
-        playbackManager = AudioPlaybackManager()
+        playbackManager = AudioPlaybackManager(this)
         updateChecker = GitHubUpdateChecker(this)
     }
 }

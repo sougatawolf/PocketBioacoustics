@@ -1,9 +1,12 @@
 package com.example.audio
 
+import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.media.MediaPlayer
+import android.net.Uri
+import com.example.data.RecordingFile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,7 +30,7 @@ data class PlaybackState(
     val errorMessage: String? = null
 )
 
-class AudioPlaybackManager {
+class AudioPlaybackManager(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var mediaPlayer: MediaPlayer? = null
     private var tickerJob: Job? = null
@@ -41,6 +44,28 @@ class AudioPlaybackManager {
 
     private val _state = MutableStateFlow(PlaybackState())
     val state: StateFlow<PlaybackState> = _state.asStateFlow()
+
+    fun togglePlay(recording: RecordingFile, startPositionMs: Long = 0L) {
+        val current = _state.value
+        val hasActive = mediaPlayer != null || pcmAudio != null
+        if (current.activeFilePath == recording.path && hasActive) {
+            if (current.isPlaying) {
+                pause()
+            } else {
+                resume()
+            }
+            return
+        }
+        playInternal(
+            recordingKey = recording.path,
+            displayName = recording.displayName,
+            extension = recording.fileExtension,
+            format = recording.format,
+            file = recording.file,
+            contentUri = recording.contentUri,
+            startPositionMs = startPositionMs
+        )
+    }
 
     fun togglePlay(file: File, startPositionMs: Long = 0L) {
         val current = _state.value
@@ -57,13 +82,33 @@ class AudioPlaybackManager {
     }
 
     fun playFile(file: File, startPositionMs: Long = 0L) {
+        val format = RecordingFileFormat.fromFile(file)
+        playInternal(
+            recordingKey = file.absolutePath,
+            displayName = file.nameWithoutExtension,
+            extension = file.extension,
+            format = format,
+            file = file,
+            contentUri = null,
+            startPositionMs = startPositionMs
+        )
+    }
+
+    private fun playInternal(
+        recordingKey: String,
+        displayName: String,
+        extension: String,
+        format: RecordingFileFormat?,
+        file: File,
+        contentUri: Uri?,
+        startPositionMs: Long
+    ) {
         releasePlayer()
-        if (!file.exists()) {
+        if (contentUri == null && !file.exists()) {
             _state.value = PlaybackState(errorMessage = "Audio file could not be found.")
             return
         }
 
-        val format = RecordingFileFormat.fromFile(file)
         if (format == RecordingFileFormat.WAV || format == RecordingFileFormat.FLAC) {
             try {
                 val player = MediaPlayer().apply {
@@ -73,7 +118,11 @@ class AudioPlaybackManager {
                             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                             .build()
                     )
-                    setDataSource(file.absolutePath)
+                    if (contentUri != null) {
+                        setDataSource(context, contentUri)
+                    } else {
+                        setDataSource(file.absolutePath)
+                    }
                     prepare()
                     setOnCompletionListener {
                         tickerJob?.cancel()
@@ -91,9 +140,9 @@ class AudioPlaybackManager {
                 player.start()
                 mediaPlayer = player
                 _state.value = PlaybackState(
-                    activeFilePath = file.absolutePath,
-                    activeFileName = file.nameWithoutExtension,
-                    activeFileExtension = file.extension,
+                    activeFilePath = recordingKey,
+                    activeFileName = displayName,
+                    activeFileExtension = extension,
                     isPlaying = true,
                     positionMs = clampedStart,
                     durationMs = duration
@@ -107,14 +156,19 @@ class AudioPlaybackManager {
 
         // Direct PCM playback via AudioTrack for AIFF, ALAC (.m4a), and high-rate FLAC fallback
         scope.launch(Dispatchers.IO) {
+            if (!file.exists()) {
+                _state.value = PlaybackState(errorMessage = "Audio file could not be found.")
+                return@launch
+            }
             val decoded = when (format) {
                 RecordingFileFormat.AIFF -> AiffFormat.decodeToLittleEndianPcm(file)
                 RecordingFileFormat.ALAC -> AlacFormat.decodeToLittleEndianPcm(file)
                 RecordingFileFormat.FLAC -> FlacFormat.decodeToLittleEndianPcm(file)
-                else -> null
+                RecordingFileFormat.WAV -> null
+                null -> null
             }
             if (decoded == null || decoded.pcmLittleEndian.isEmpty()) {
-                _state.value = PlaybackState(errorMessage = "Unable to play ${file.name}.")
+                _state.value = PlaybackState(errorMessage = "Unable to play $displayName.$extension.")
                 return@launch
             }
             val origBytesPerSec = (decoded.sampleRateHz.toLong() * decoded.channels * 2L).coerceAtLeast(1L)
@@ -134,9 +188,9 @@ class AudioPlaybackManager {
             pcmByteCursor.set(startByte)
             pcmPlaying = true
             _state.value = PlaybackState(
-                activeFilePath = file.absolutePath,
-                activeFileName = file.nameWithoutExtension,
-                activeFileExtension = file.extension,
+                activeFilePath = recordingKey,
+                activeFileName = displayName,
+                activeFileExtension = extension,
                 isPlaying = true,
                 positionMs = clampedStart,
                 durationMs = durationMs

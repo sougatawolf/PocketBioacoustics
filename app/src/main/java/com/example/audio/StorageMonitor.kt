@@ -122,19 +122,17 @@ class StorageMonitor(
 
     private fun readSnapshot(): StorageSnapshot {
         return try {
-            val dir = recordingRepository.recordingsDirectory()
+            val dir = recordingRepository.storageStatDirectory()
             val statFs = StatFs(dir.absolutePath)
             val available = statFs.availableBytes.coerceAtLeast(0L)
             val total = statFs.totalBytes.coerceAtLeast(available)
-            val audioFiles = dir.listFiles { file ->
-                file.isFile && file.extension.lowercase() in RecordingFileFormat.SUPPORTED_EXTENSIONS
-            } ?: emptyArray()
-            val recordingsBytes = audioFiles.sumOf { it.length().coerceAtLeast(0L) }
+            val tracked = recordingRepository.recordings.value
+            val recordingsBytes = tracked.sumOf { it.sizeBytes.coerceAtLeast(0L) }
             StorageSnapshot(
                 availableBytes = available,
                 totalBytes = total,
                 recordingsUsedBytes = recordingsBytes,
-                recordingsCount = audioFiles.size
+                recordingsCount = tracked.size
             )
         } catch (_: Exception) {
             StorageSnapshot()

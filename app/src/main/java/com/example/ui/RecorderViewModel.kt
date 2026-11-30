@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -34,6 +35,7 @@ import com.example.data.RecorderSettings
 import com.example.data.RecordingFile
 import com.example.data.RecordingRepository
 import com.example.data.RecordingSchedule
+import com.example.data.RecordingsFolderNaming
 import com.example.service.RecordingService
 import com.example.update.AppUpdateInfo
 import com.example.update.GitHubUpdateChecker
@@ -67,7 +69,9 @@ data class ArchiveUiState(
     val totalDurationMs: Long = 0L,
     val totalSizeBytes: Long = 0L,
     val searchQuery: String = "",
-    val sortOrder: ArchiveSortOrder = ArchiveSortOrder.NEWEST
+    val sortOrder: ArchiveSortOrder = ArchiveSortOrder.NEWEST,
+    val activeFolderDisplay: String = RecordingsFolderNaming.defaultDisplayFolder(),
+    val isCustomFolder: Boolean = false
 )
 
 data class PlaybackInspectorState(
@@ -226,8 +230,9 @@ class RecorderViewModel(
     val archiveUiState: StateFlow<ArchiveUiState> = combine(
         recordingRepository.recordings,
         searchQuery,
-        sortOrder
-    ) { allFiles, query, order ->
+        sortOrder,
+        settings
+    ) { allFiles, query, order, currentSettings ->
         val filtered = if (query.isBlank()) {
             allFiles
         } else {
@@ -246,7 +251,12 @@ class RecorderViewModel(
             totalDurationMs = allFiles.sumOf { it.durationMs },
             totalSizeBytes = allFiles.sumOf { it.sizeBytes },
             searchQuery = query,
-            sortOrder = order
+            sortOrder = order,
+            activeFolderDisplay = RecordingsFolderNaming.formatDisplayPath(
+                customTreeUri = currentSettings.customRecordingsTreeUri,
+                customLabel = currentSettings.customRecordingsFolderLabel
+            ),
+            isCustomFolder = !currentSettings.customRecordingsTreeUri.isNullOrBlank()
         )
     }.stateIn(
         scope = viewModelScope,
@@ -308,7 +318,13 @@ class RecorderViewModel(
     init {
         viewModelScope.launch {
             val initialSettings = preferencesRepository.settingsFlow.first()
+            recordingRepository.setDestinationConfig(
+                treeUri = initialSettings.customRecordingsTreeUri,
+                folderLabel = initialSettings.customRecordingsFolderLabel
+            )
             recordingEngine.syncIdleSettings(initialSettings)
+            recordingRepository.refresh()
+            storageMonitor.refresh()
             runLaunchUpdateCheckOnce(initialSettings)
         }
         viewModelScope.launch {
@@ -360,7 +376,6 @@ class RecorderViewModel(
                 }
         }
         probeAudioCapabilities()
-        refreshRecordings()
     }
 
     private fun ensureVisualizationLoaded(recording: RecordingFile) {
@@ -375,7 +390,7 @@ class RecorderViewModel(
         loadingVisualizationPath.value = recording.path
         visualizationJob = viewModelScope.launch {
             val extracted = withContext(Dispatchers.IO) {
-                RecordingVisualizationExtractor.extract(recording.file)
+                RecordingVisualizationExtractor.extract(recording.file)?.copy(filePath = recording.path)
             }
             if (extracted != null) {
                 synchronized(visualizationCache) {
@@ -625,7 +640,7 @@ class RecorderViewModel(
                     file = target.file,
                     startFraction = normalized.start,
                     endFraction = normalized.endInclusive
-                )
+                )?.copy(filePath = target.path)
             }
             if (extracted != null && playbackInspectorState.value.inspectedRecording?.path == target.path) {
                 detailedSliceVisualization.value = extracted
@@ -655,7 +670,7 @@ class RecorderViewModel(
         }
         inspectedFilePath.value = recording.path
         ensureVisualizationLoaded(recording)
-        playbackManager.togglePlay(recording.file, startPositionMs = startPos)
+        playbackManager.togglePlay(recording, startPositionMs = startPos)
     }
 
     fun seekPlayback(positionMs: Long) {
@@ -676,9 +691,10 @@ class RecorderViewModel(
             if (playbackManager.state.value.activeFilePath == recording.path) {
                 playbackManager.stop()
             }
-            val ext = recording.file.extension.ifEmpty { recording.format.extension }
+            val ext = recording.fileExtension.ifEmpty { recording.format.extension }
             val ok = recordingRepository.renameRecording(recording, newName)
-            _transientMessage.value = if (ok) "Renamed to $newName.$ext" else "Could not rename file."
+            val clean = RecordingsFolderNaming.sanitizeRecordingBaseName(newName)
+            _transientMessage.value = if (ok) "Renamed to $clean.$ext" else "Could not rename file."
         }
     }
 
@@ -687,7 +703,7 @@ class RecorderViewModel(
             if (playbackManager.state.value.activeFilePath == recording.path) {
                 playbackManager.stop()
             }
-            val ext = recording.file.extension.ifEmpty { recording.format.extension }
+            val ext = recording.fileExtension.ifEmpty { recording.format.extension }
             val ok = recordingRepository.deleteRecording(recording)
             storageMonitor.refresh()
             _transientMessage.value = if (ok) "Deleted ${recording.displayName}.$ext" else "Could not delete file."
@@ -696,13 +712,49 @@ class RecorderViewModel(
 
     fun exportRecording(recording: RecordingFile, destinationUri: Uri) {
         viewModelScope.launch {
-            val ext = recording.file.extension.ifEmpty { recording.format.extension }
+            val ext = recording.fileExtension.ifEmpty { recording.format.extension }
             val ok = recordingRepository.copyToUri(recording, destinationUri)
             _transientMessage.value = if (ok) {
                 "Saved ${recording.displayName}.$ext"
             } else {
                 "Failed to save copy."
             }
+        }
+    }
+
+    fun selectCustomRecordingsFolder(context: Context, treeUri: Uri) {
+        if (recordingEngine.state.value.status != RecordingStatus.IDLE) {
+            _transientMessage.value = "Stop recording before changing the save folder."
+            return
+        }
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        try {
+            context.contentResolver.takePersistableUriPermission(treeUri, flags)
+        } catch (_: SecurityException) {
+            _transientMessage.value = "Could not obtain persistent folder permission."
+            return
+        }
+        val label = recordingRepository.resolveTreeDisplayLabel(treeUri)
+        viewModelScope.launch {
+            preferencesRepository.setCustomRecordingsFolder(treeUri.toString(), label)
+            recordingRepository.setDestinationConfig(treeUri.toString(), label)
+            recordingRepository.refresh()
+            storageMonitor.refresh()
+            _transientMessage.value = "Save folder set to $label"
+        }
+    }
+
+    fun resetRecordingsFolderToDefault() {
+        if (recordingEngine.state.value.status != RecordingStatus.IDLE) {
+            _transientMessage.value = "Stop recording before changing the save folder."
+            return
+        }
+        viewModelScope.launch {
+            preferencesRepository.setCustomRecordingsFolder(null, null)
+            recordingRepository.setDestinationConfig(null, null)
+            recordingRepository.refresh()
+            storageMonitor.refresh()
+            _transientMessage.value = "Save folder reset to ${recordingRepository.activeFolderDisplayPath()}"
         }
     }
 

@@ -41,7 +41,9 @@ data class RecorderSettings(
     val githubUpdateRepo: String = "sougatawolf/PocketBioacoustics",
     val updateCheckFrequency: UpdateCheckFrequency = UpdateCheckFrequency.THREE_DAYS,
     val skippedUpdateTag: String = "",
-    val lastUpdateCheckMs: Long = 0L
+    val lastUpdateCheckMs: Long = 0L,
+    val customRecordingsTreeUri: String? = null,
+    val customRecordingsFolderLabel: String? = null
 ) {
     val totalCycleSeconds: Int
         get() = if (continuousNoGap) {
@@ -108,6 +110,8 @@ class RecorderPreferencesRepository(private val context: Context) {
         val UPDATE_CHECK_FREQUENCY = stringPreferencesKey("update_check_frequency")
         val SKIPPED_UPDATE_TAG = stringPreferencesKey("skipped_update_tag")
         val LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
+        val CUSTOM_RECORDINGS_TREE_URI = stringPreferencesKey("custom_recordings_tree_uri")
+        val CUSTOM_RECORDINGS_FOLDER_LABEL = stringPreferencesKey("custom_recordings_folder_label")
     }
 
     val settingsFlow: Flow<RecorderSettings> = context.recorderDataStore.data.map { prefs ->
@@ -193,6 +197,8 @@ class RecorderPreferencesRepository(private val context: Context) {
         val updateCheckFrequency = UpdateCheckFrequency.THREE_DAYS
         val skippedUpdateTag = prefs[Keys.SKIPPED_UPDATE_TAG] ?: ""
         val lastUpdateCheckMs = prefs[Keys.LAST_UPDATE_CHECK_MS] ?: 0L
+        val customRecordingsTreeUri = prefs[Keys.CUSTOM_RECORDINGS_TREE_URI]?.takeIf { it.isNotBlank() }
+        val customRecordingsFolderLabel = prefs[Keys.CUSTOM_RECORDINGS_FOLDER_LABEL]?.takeIf { it.isNotBlank() }
 
         RecorderSettings(
             intervalSeconds = clampedInterval,
@@ -210,7 +216,9 @@ class RecorderPreferencesRepository(private val context: Context) {
             githubUpdateRepo = githubUpdateRepo,
             updateCheckFrequency = updateCheckFrequency,
             skippedUpdateTag = skippedUpdateTag,
-            lastUpdateCheckMs = lastUpdateCheckMs
+            lastUpdateCheckMs = lastUpdateCheckMs,
+            customRecordingsTreeUri = customRecordingsTreeUri,
+            customRecordingsFolderLabel = customRecordingsFolderLabel
         )
     }
 
@@ -337,6 +345,23 @@ class RecorderPreferencesRepository(private val context: Context) {
     suspend fun setLastUpdateCheckMs(timestampMs: Long) {
         context.recorderDataStore.edit { prefs ->
             prefs[Keys.LAST_UPDATE_CHECK_MS] = timestampMs
+        }
+    }
+
+    suspend fun setCustomRecordingsFolder(treeUri: String?, folderLabel: String?) {
+        context.recorderDataStore.edit { prefs ->
+            if (treeUri.isNullOrBlank()) {
+                prefs.remove(Keys.CUSTOM_RECORDINGS_TREE_URI)
+                prefs.remove(Keys.CUSTOM_RECORDINGS_FOLDER_LABEL)
+            } else {
+                prefs[Keys.CUSTOM_RECORDINGS_TREE_URI] = treeUri.trim()
+                val cleanLabel = folderLabel?.trim()
+                if (cleanLabel.isNullOrEmpty()) {
+                    prefs.remove(Keys.CUSTOM_RECORDINGS_FOLDER_LABEL)
+                } else {
+                    prefs[Keys.CUSTOM_RECORDINGS_FOLDER_LABEL] = cleanLabel
+                }
+            }
         }
     }
 }

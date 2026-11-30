@@ -52,6 +52,10 @@ class RecordingService : Service() {
                 acquireWakeLock()
                 serviceScope.launch {
                     val settings = app.preferencesRepository.settingsFlow.first()
+                    app.recordingRepository.setDestinationConfig(
+                        treeUri = settings.customRecordingsTreeUri,
+                        folderLabel = settings.customRecordingsFolderLabel
+                    )
                     val started = app.recordingEngine.startSession(settings)
                     if (started) {
                         if (settings.gpsTagMode != GpsTagMode.OFF && app.gpsTagManager.hasLocationPermission()) {

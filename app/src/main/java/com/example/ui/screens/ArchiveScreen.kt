@@ -1,6 +1,9 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.DocumentsContract
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -30,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
@@ -47,6 +51,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -101,7 +106,11 @@ fun ArchiveScreen(
     playbackState: PlaybackState,
     playbackInspectorState: PlaybackInspectorState,
     storageUsageEstimate: StorageUsageEstimate,
+    isRecordingActive: Boolean,
     onRefresh: () -> Unit,
+    onSelectCustomFolder: (Uri) -> Unit,
+    onResetDefaultFolder: () -> Unit,
+    onBlockedFolderChange: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onSortOrderChange: (ArchiveSortOrder) -> Unit,
     onInspectRecording: (RecordingFile) -> Unit,
@@ -111,7 +120,7 @@ fun ArchiveScreen(
     onStopPlayback: () -> Unit,
     onRenameRecording: (RecordingFile, String) -> Unit,
     onDeleteRecording: (RecordingFile) -> Unit,
-    onExportRecording: (RecordingFile, android.net.Uri) -> Unit,
+    onExportRecording: (RecordingFile, Uri) -> Unit,
     onGoToStudio: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -146,9 +155,35 @@ fun ArchiveScreen(
         }
     }
 
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            onSelectCustomFolder(uri)
+        }
+    }
+
+    fun launchFolderPicker() {
+        if (isRecordingActive) {
+            onBlockedFolderChange()
+            return
+        }
+        val initialUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                DocumentsContract.buildDocumentUri(
+                    "com.android.externalstorage.documents",
+                    "primary:Recordings"
+                )
+            }.getOrNull()
+        } else {
+            null
+        }
+        folderPickerLauncher.launch(initialUri)
+    }
+
     fun shareRecording(recording: RecordingFile) {
-        val ext = recording.file.extension.ifEmpty { recording.format.extension }
-        val uri = FileProvider.getUriForFile(
+        val ext = recording.fileExtension.ifEmpty { recording.format.extension }
+        val uri = recording.contentUri ?: FileProvider.getUriForFile(
             context,
             "${context.packageName}.fileprovider",
             recording.file
@@ -184,8 +219,18 @@ fun ArchiveScreen(
                         totalFiles = archiveState.totalFiles,
                         totalDurationMs = archiveState.totalDurationMs,
                         totalSizeBytes = archiveState.totalSizeBytes,
+                        activeFolderDisplay = archiveState.activeFolderDisplay,
+                        isCustomFolder = archiveState.isCustomFolder,
                         storageUsageEstimate = storageUsageEstimate,
-                        onRefresh = onRefresh
+                        onRefresh = onRefresh,
+                        onChangeFolderClick = ::launchFolderPicker,
+                        onResetDefaultFolder = {
+                            if (isRecordingActive) {
+                                onBlockedFolderChange()
+                            } else {
+                                onResetDefaultFolder()
+                            }
+                        }
                     )
                 }
 
@@ -288,7 +333,7 @@ fun ArchiveScreen(
                             onTogglePlay = { onTogglePlay(recording) },
                             onShare = { shareRecording(recording) },
                             onSaveCopy = {
-                                val ext = recording.file.extension.ifEmpty { recording.format.extension }
+                                val ext = recording.fileExtension.ifEmpty { recording.format.extension }
                                 pendingExportRecording = recording
                                 saveCopyLauncher.launch("${recording.displayName}.$ext")
                             },
@@ -326,7 +371,7 @@ fun ArchiveScreen(
     }
 
     renameTarget?.let { target ->
-        val ext = target.file.extension.ifEmpty { target.format.extension }
+        val ext = target.fileExtension.ifEmpty { target.format.extension }
         RenameRecordingDialog(
             currentName = target.displayName,
             extension = ext,
@@ -339,7 +384,7 @@ fun ArchiveScreen(
     }
 
     deleteTarget?.let { target ->
-        val ext = target.file.extension.ifEmpty { target.format.extension }
+        val ext = target.fileExtension.ifEmpty { target.format.extension }
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
             title = { Text("Delete Recording?") },
@@ -438,7 +483,7 @@ private fun PlaybackTelemetryCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        val ext = recording.file.extension.ifEmpty { recording.format.extension }
+                        val ext = recording.fileExtension.ifEmpty { recording.format.extension }
                         Text(
                             text = "${recording.displayName}.$ext • ${Formatters.formatDateFull(playingEpochMs)}",
                             style = MaterialTheme.typography.labelMedium,
@@ -492,7 +537,7 @@ private fun PlaybackTelemetryCard(
                     verticalAlignment = Alignment.Top
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        val ext = recording?.file?.extension?.ifEmpty { recording.format.extension }
+                        val ext = recording?.fileExtension?.ifEmpty { recording.format.extension }
                         Text(
                             text = if (recording != null) {
                                 "${recording.displayName}.$ext • ${recording.format.label} ${sampleRateHz / 1000f}k"
@@ -750,8 +795,12 @@ private fun ArchiveSummaryCard(
     totalFiles: Int,
     totalDurationMs: Long,
     totalSizeBytes: Long,
+    activeFolderDisplay: String,
+    isCustomFolder: Boolean,
     storageUsageEstimate: StorageUsageEstimate,
-    onRefresh: () -> Unit
+    onRefresh: () -> Unit,
+    onChangeFolderClick: () -> Unit,
+    onResetDefaultFolder: () -> Unit
 ) {
     val snap = storageUsageEstimate.snapshot
     val wavColor = when (storageUsageEstimate.health) {
@@ -801,6 +850,69 @@ private fun ArchiveSummaryCard(
                         imageVector = Icons.Rounded.Refresh,
                         contentDescription = "Refresh recordings"
                     )
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FolderOpen,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.tertiary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.archive_save_folder_label),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = activeFolderDisplay,
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("active_recordings_folder_text")
+                        )
+                    }
+                    AnimatedVisibility(visible = isCustomFolder) {
+                        TextButton(
+                            onClick = onResetDefaultFolder,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("reset_recordings_folder_button")
+                        ) {
+                            Text(stringResource(R.string.archive_reset_folder_button))
+                        }
+                    }
+                    FilledTonalButton(
+                        onClick = onChangeFolderClick,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("change_recordings_folder_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CreateNewFolder,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(stringResource(R.string.archive_change_folder_button))
+                    }
                 }
             }
 
@@ -870,6 +982,13 @@ private fun EmptyArchiveState(
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        if (!isSearchFiltered) {
+            Text(
+                text = stringResource(R.string.empty_archive_reinstall_hint),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
         Button(
             onClick = if (isSearchFiltered) onClearSearch else onGoToStudio,
             modifier = Modifier.testTag("empty_archive_cta")
@@ -948,7 +1067,7 @@ private fun RecordingFileCard(
 
             Spacer(modifier = Modifier.width(12.dp))
 
-            val ext = recording.file.extension.ifEmpty { recording.format.extension }
+            val ext = recording.fileExtension.ifEmpty { recording.format.extension }
             val startEpochMs = Formatters.resolveRecordingStartMs(
                 displayName = recording.displayName,
                 createdAtMs = recording.createdAtMs,

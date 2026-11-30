@@ -31,6 +31,7 @@ import com.example.audio.WavFileWriter
 import com.example.audio.WavHeader
 import com.example.data.RecorderSettings
 import com.example.data.RecordingSchedule
+import com.example.data.RecordingsFolderNaming
 import com.example.data.ScheduleMode
 import com.example.update.GitHubReleaseParser
 import com.example.update.UpdateCheckFrequency
@@ -943,5 +944,45 @@ class WavRecorderUnitTest {
         assertEquals(2, parsed.parsedNotes.corrections.size)
         assertTrue(parsed.parsedNotes.corrections[0].contains("FLAC tail flush"))
     }
-}
 
+    @Test
+    fun recordingsFolderNaming_formatsDefaultAndCustomTreeLabelsCorrectly() {
+        assertEquals("Recordings/PocketBioacoustics/", RecordingsFolderNaming.defaultDisplayFolder(34))
+        assertEquals("Recordings/PocketBioacoustics/", RecordingsFolderNaming.defaultDisplayFolder(31))
+        assertEquals("Music/PocketBioacoustics/", RecordingsFolderNaming.defaultDisplayFolder(30))
+        assertEquals("PocketBioacoustics/", RecordingsFolderNaming.defaultDisplayFolder(28))
+
+        assertEquals(
+            "Recordings/PocketBioacoustics/",
+            RecordingsFolderNaming.formatDisplayPath(null, null, sdkInt = 34)
+        )
+        assertEquals(
+            "FieldSurvey2026/",
+            RecordingsFolderNaming.formatDisplayPath(
+                "content://com.android.externalstorage.documents/tree/primary%3AFieldSurvey2026",
+                "FieldSurvey2026",
+                sdkInt = 34
+            )
+        )
+        assertEquals(
+            "Recordings/PocketBioacoustics/",
+            RecordingsFolderNaming.extractTreeFolderLabel(
+                "content://com.android.externalstorage.documents/tree/primary%3ARecordings%2FPocketBioacoustics"
+            )
+        )
+        assertEquals(
+            "1A2B-3C4D: BioAudio/",
+            RecordingsFolderNaming.extractTreeFolderLabel(
+                "content://com.android.externalstorage.documents/tree/1A2B-3C4D%3ABioAudio"
+            )
+        )
+        assertEquals(
+            "dawn_chorus_01",
+            RecordingsFolderNaming.sanitizeRecordingBaseName("  dawn:chorus/01.wav  ".replace(":", "_").replace("/", "_"))
+        )
+        assertEquals(
+            "dawn_chorus_01",
+            RecordingsFolderNaming.sanitizeRecordingBaseName("dawn:chorus/01.flac")
+        )
+    }
+}
