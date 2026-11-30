@@ -111,7 +111,9 @@ import com.example.audio.AudioCapabilities
 import com.example.audio.AudioInputSource
 import com.example.audio.AudioQuality
 import com.example.audio.BatteryUsageEstimate
+import com.example.audio.BluetoothAudioRouteController
 import com.example.audio.GpsTagMode
+import com.example.audio.MicrophoneDescriptorHelper
 import com.example.audio.RecordingFileFormat
 import com.example.audio.RecordingState
 import com.example.audio.RecordingStatus
@@ -202,6 +204,14 @@ fun RecorderScreen(
     }
     var pendingGpsMode by remember { mutableStateOf<GpsTagMode?>(null) }
     var micPermissionRequestedOnce by remember { mutableStateOf(false) }
+    var pendingRecordStartAfterBtPermission by remember { mutableStateOf(false) }
+
+    fun isSelectedMicBluetooth(): Boolean {
+        val option = audioCapabilities.availableMicrophones.firstOrNull {
+            it.stableKey == settings.selectedMicKey
+        } ?: return false
+        return MicrophoneDescriptorHelper.isBluetoothType(option.deviceType)
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -244,6 +254,30 @@ fun RecorderScreen(
         onStartRecording()
     }
 
+    val bluetoothPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val shouldStartAfter = pendingRecordStartAfterBtPermission
+        pendingRecordStartAfterBtPermission = false
+        if (granted) {
+            onProbeCapabilities()
+            if (shouldStartAfter) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    onStartRecording()
+                }
+            }
+        } else {
+            onShowMessage("Nearby devices permission is needed to record from a Bluetooth mic.")
+        }
+    }
+
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -251,6 +285,14 @@ fun RecorderScreen(
         micPermissionRequestedOnce = true
         if (granted) {
             onProbeCapabilities()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                isSelectedMicBluetooth() &&
+                !BluetoothAudioRouteController.hasBluetoothConnectPermission(context)
+            ) {
+                pendingRecordStartAfterBtPermission = true
+                bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                return@rememberLauncherForActivityResult
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 ContextCompat.checkSelfPermission(
                     context,
@@ -282,6 +324,14 @@ fun RecorderScreen(
     fun triggerStartFlow() {
         if (!hasMicPermission) {
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            isSelectedMicBluetooth() &&
+            !BluetoothAudioRouteController.hasBluetoothConnectPermission(context)
+        ) {
+            pendingRecordStartAfterBtPermission = true
+            bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
             return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -636,7 +686,20 @@ fun RecorderScreen(
                 intervalSeconds = recordingState.targetRecordingDurationSeconds,
                 isRecordingActive = !isIdle,
                 onQualitySelected = onQualityChanged,
-                onMicSelected = onSelectedMicChanged,
+                onMicSelected = { micKey ->
+                    onSelectedMicChanged(micKey)
+                    val chosen = audioCapabilities.availableMicrophones.firstOrNull {
+                        it.stableKey == micKey
+                    }
+                    if (chosen != null &&
+                        MicrophoneDescriptorHelper.isBluetoothType(chosen.deviceType) &&
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        !BluetoothAudioRouteController.hasBluetoothConnectPermission(context)
+                    ) {
+                        pendingRecordStartAfterBtPermission = false
+                        bluetoothPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                    }
+                },
                 onInputSourceSelected = onAudioInputSourceChanged,
                 onRefreshMicrophones = onProbeCapabilities,
                 modifier = Modifier.tourTarget(TourTargetId.STUDIO_SAMPLING_MIC)

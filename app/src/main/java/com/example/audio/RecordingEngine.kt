@@ -1,6 +1,7 @@
 package com.example.audio
 
 import android.annotation.SuppressLint
+import android.media.AudioDeviceInfo
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Process
@@ -108,7 +109,8 @@ class RecordingEngine(
     private val recordingRepository: RecordingRepository,
     private val batteryMonitor: BatteryMonitor,
     private val gpsTagManager: GpsTagManager,
-    private val capabilityProber: AudioCapabilityProber
+    private val capabilityProber: AudioCapabilityProber,
+    private val bluetoothRouteController: BluetoothAudioRouteController
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -549,50 +551,180 @@ class RecordingEngine(
         _state.value = _state.value.copy(errorMessage = null)
     }
 
+    private data class StartedAudioCapture(
+        val audioRecord: AudioRecord,
+        val preferredDevice: AudioDeviceInfo?
+    )
+
     @SuppressLint("MissingPermission")
-    private fun createConfiguredAudioRecord(
+    private fun createAndStartAudioRecord(
         quality: AudioQuality,
         bufferSizeBytes: Int,
         micKey: String,
         inputSource: AudioInputSource
-    ): AudioRecord? {
+    ): Result<StartedAudioCapture> {
         val preferredDevice = capabilityProber.findPreferredInputDevice(micKey)
+        if (preferredDevice != null && MicrophoneDescriptorHelper.isBluetoothScoType(preferredDevice.type)) {
+            when (
+                val routeResult = bluetoothRouteController.activateRoute(
+                    targetInputDevice = preferredDevice,
+                    shouldContinue = { captureRunning }
+                )
+            ) {
+                is BluetoothRouteResult.Failed -> {
+                    return Result.failure(IllegalStateException(routeResult.userMessage))
+                }
+                BluetoothRouteResult.Connected,
+                BluetoothRouteResult.NotNeeded -> Unit
+            }
+        }
+
         val primarySource = capabilityProber.resolveEffectiveAudioSource(inputSource)
-        val candidateSources = if (primarySource == MediaRecorder.AudioSource.UNPROCESSED) {
-            listOf(
+
+        fun tryOpenAndStart(
+            candidateSources: List<Int>,
+            device: AudioDeviceInfo?,
+            requireDeviceMatch: Boolean
+        ): AudioRecord? {
+            var fallbackWorking: AudioRecord? = null
+            for (source in candidateSources) {
+                var candidate: AudioRecord? = null
+                try {
+                    candidate = AudioRecord(
+                        source,
+                        quality.sampleRateHz,
+                        quality.channelConfig,
+                        quality.audioEncoding,
+                        bufferSizeBytes
+                    )
+                    if (device != null) {
+                        candidate.setPreferredDevice(device)
+                    }
+                    if (candidate.state != AudioRecord.STATE_INITIALIZED) {
+                        candidate.release()
+                        continue
+                    }
+                    candidate.startRecording()
+                    if (candidate.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                        candidate.release()
+                        continue
+                    }
+                    if (requireDeviceMatch && device != null) {
+                        val routed = candidate.routedDevice
+                        if (routed != null && routed.type != device.type) {
+                            if (fallbackWorking == null) {
+                                fallbackWorking = candidate
+                            } else {
+                                candidate.release()
+                            }
+                            continue
+                        }
+                    }
+                    fallbackWorking?.let {
+                        try {
+                            it.stop()
+                        } catch (_: Exception) {
+                        }
+                        try {
+                            it.release()
+                        } catch (_: Exception) {
+                        }
+                    }
+                    return candidate
+                } catch (_: Exception) {
+                    try {
+                        candidate?.release()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            return fallbackWorking
+        }
+
+        val isBtSco = preferredDevice?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+        val isBleHeadset = preferredDevice?.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+
+        val initialSources = when {
+            isBtSco -> {
+                if (primarySource == MediaRecorder.AudioSource.VOICE_RECOGNITION) {
+                    listOf(
+                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                        MediaRecorder.AudioSource.MIC,
+                        MediaRecorder.AudioSource.VOICE_RECOGNITION
+                    )
+                } else {
+                    listOf(
+                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                        MediaRecorder.AudioSource.MIC
+                    )
+                }
+            }
+            isBleHeadset -> listOf(
+                primarySource,
+                MediaRecorder.AudioSource.MIC,
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            ).distinct()
+            primarySource == MediaRecorder.AudioSource.UNPROCESSED -> listOf(
                 MediaRecorder.AudioSource.UNPROCESSED,
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
                 MediaRecorder.AudioSource.MIC
             )
-        } else {
-            listOf(primarySource, MediaRecorder.AudioSource.MIC).distinct()
+            else -> listOf(primarySource, MediaRecorder.AudioSource.MIC).distinct()
         }
 
-        for (source in candidateSources) {
-            var candidate: AudioRecord? = null
-            try {
-                candidate = AudioRecord(
-                    source,
-                    quality.sampleRateHz,
-                    quality.channelConfig,
-                    quality.audioEncoding,
-                    bufferSizeBytes
+        var started = tryOpenAndStart(
+            candidateSources = initialSources,
+            device = preferredDevice,
+            requireDeviceMatch = preferredDevice != null && MicrophoneDescriptorHelper.isBluetoothType(preferredDevice.type)
+        )
+
+        // If a BLE Audio headset refused direct AudioRecord routing (routed elsewhere), switch to
+        // communication routing + VOICE_COMMUNICATION / MIC fallback.
+        if (isBleHeadset && started != null) {
+            val routedType = started.routedDevice?.type
+            if (routedType != null && routedType != AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                val commResult = bluetoothRouteController.activateRoute(
+                    targetInputDevice = preferredDevice,
+                    forceCommunicationForBle = true,
+                    shouldContinue = { captureRunning }
                 )
-                if (preferredDevice != null) {
-                    candidate.setPreferredDevice(preferredDevice)
-                }
-                if (candidate.state == AudioRecord.STATE_INITIALIZED) {
-                    return candidate
-                }
-                candidate.release()
-            } catch (_: Exception) {
-                try {
-                    candidate?.release()
-                } catch (_: Exception) {
+                if (commResult is BluetoothRouteResult.Connected) {
+                    val commAttempt = tryOpenAndStart(
+                        candidateSources = listOf(
+                            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                            MediaRecorder.AudioSource.MIC
+                        ),
+                        device = preferredDevice,
+                        requireDeviceMatch = true
+                    )
+                    if (commAttempt != null) {
+                        try {
+                            started.stop()
+                        } catch (_: Exception) {
+                        }
+                        try {
+                            started.release()
+                        } catch (_: Exception) {
+                        }
+                        started = commAttempt
+                    }
                 }
             }
         }
-        return null
+
+        return if (started != null) {
+            Result.success(StartedAudioCapture(started, preferredDevice))
+        } else {
+            bluetoothRouteController.releaseRoute()
+            val errorText = if (preferredDevice != null &&
+                MicrophoneDescriptorHelper.isBluetoothType(preferredDevice.type)
+            ) {
+                "Could not start audio capture on Bluetooth mic (${quality.shortLabel}). Try 16 kHz or reconnect your headset."
+            } else {
+                "Could not initialize selected microphone hardware."
+            }
+            Result.failure(IllegalStateException(errorText))
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -624,25 +756,11 @@ class RecordingEngine(
         val audioRecordBufferSize = maxOf(minBuf * 2, readBufferSize * 4)
 
         var audioRecord: AudioRecord? = null
+        var activePreferredDevice: AudioDeviceInfo? = null
         var writer: AudioSegmentWriter? = null
+        var sessionErrorMessage: String? = null
 
         try {
-            audioRecord = createConfiguredAudioRecord(
-                quality = quality,
-                bufferSizeBytes = audioRecordBufferSize,
-                micKey = micKey,
-                inputSource = inputSource
-            )
-
-            if (audioRecord == null || audioRecord.state != AudioRecord.STATE_INITIALIZED) {
-                captureRunning = false
-                _state.value = _state.value.copy(
-                    status = RecordingStatus.IDLE,
-                    errorMessage = "Could not initialize selected microphone hardware."
-                )
-                return
-            }
-
             var segmentNumber = 1
             var completedSegments = 0
             var totalSessionPcmBytes = 0L
@@ -654,16 +772,58 @@ class RecordingEngine(
             var peakDb = RecordingState.MIN_DB
             var lastUiEmitTimeMs = 0L
             var isHardwareRecording = false
+            var consecutiveErrorReads = 0
+            var firstZeroReadElapsedMs = 0L
 
             fun stopHardwareIfRecording() {
                 if (isHardwareRecording) {
                     try {
-                        audioRecord.stop()
+                        if (audioRecord?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                            audioRecord?.stop()
+                        }
                     } catch (_: Exception) {
                     }
+                    try {
+                        audioRecord?.release()
+                    } catch (_: Exception) {
+                    }
+                    audioRecord = null
+                    activePreferredDevice = null
                     isHardwareRecording = false
                     lowCutFilter.resetState()
                 }
+                bluetoothRouteController.releaseRoute()
+            }
+
+            fun startHardwareRecordingOrThrow(): AudioRecord {
+                audioRecord?.let { existing ->
+                    if (isHardwareRecording && existing.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        return existing
+                    }
+                    try {
+                        existing.release()
+                    } catch (_: Exception) {
+                    }
+                    audioRecord = null
+                }
+                val result = createAndStartAudioRecord(
+                    quality = quality,
+                    bufferSizeBytes = audioRecordBufferSize,
+                    micKey = micKey,
+                    inputSource = inputSource
+                )
+                val started = result.getOrElse { err ->
+                    throw IllegalStateException(
+                        err.message ?: "Could not start microphone hardware.",
+                        err
+                    )
+                }
+                audioRecord = started.audioRecord
+                activePreferredDevice = started.preferredDevice
+                isHardwareRecording = true
+                consecutiveErrorReads = 0
+                firstZeroReadElapsedMs = 0L
+                return started.audioRecord
             }
 
             fun finalizeCurrentWriter(): Boolean {
@@ -909,8 +1069,7 @@ class RecordingEngine(
                         }
 
                         if (!isHardwareRecording) {
-                            audioRecord.startRecording()
-                            isHardwareRecording = true
+                            startHardwareRecordingOrThrow()
                         }
 
                         segmentNumber++
@@ -967,8 +1126,7 @@ class RecordingEngine(
                 triggerPreRecordBufferedMs = 0L
             )
 
-            audioRecord.startRecording()
-            isHardwareRecording = true
+            startHardwareRecordingOrThrow()
 
             while (captureRunning) {
                 if (checkLowBattery()) {
@@ -987,8 +1145,7 @@ class RecordingEngine(
                     if (!liveTriggerConfig.enabled) {
                         openNextWriter()
                     }
-                    audioRecord.startRecording()
-                    isHardwareRecording = true
+                    startHardwareRecordingOrThrow()
                     _state.value = _state.value.copy(
                         status = if (liveTriggerConfig.enabled) {
                             RecordingStatus.ARMED_TRIGGER
@@ -1032,8 +1189,7 @@ class RecordingEngine(
                     if (!liveTriggerConfig.enabled) {
                         openNextWriter()
                     }
-                    audioRecord.startRecording()
-                    isHardwareRecording = true
+                    startHardwareRecordingOrThrow()
                     _state.value = _state.value.copy(
                         status = if (liveTriggerConfig.enabled) {
                             RecordingStatus.ARMED_TRIGGER
@@ -1057,16 +1213,49 @@ class RecordingEngine(
                     continue
                 }
 
-                if (!isHardwareRecording) {
-                    audioRecord.startRecording()
-                    isHardwareRecording = true
+                val activeRecorder = if (!isHardwareRecording || audioRecord == null) {
+                    startHardwareRecordingOrThrow()
+                } else {
+                    audioRecord!!
                 }
 
-                val bytesRead = audioRecord.read(buffer, 0, buffer.size)
+                val bytesRead = activeRecorder.read(buffer, 0, buffer.size)
                 if (bytesRead <= 0) {
-                    if (bytesRead < 0) Thread.sleep(20L)
+                    if (bytesRead < 0) {
+                        consecutiveErrorReads++
+                        Thread.sleep(20L)
+                        if (consecutiveErrorReads >= 50) {
+                            throw IllegalStateException(
+                                if (activePreferredDevice != null &&
+                                    MicrophoneDescriptorHelper.isBluetoothType(activePreferredDevice!!.type)
+                                ) {
+                                    "Bluetooth microphone audio stream stopped responding."
+                                } else {
+                                    "Microphone audio read failed (code $bytesRead)."
+                                }
+                            )
+                        }
+                    } else {
+                        val nowElapsed = SystemClock.elapsedRealtime()
+                        if (firstZeroReadElapsedMs == 0L) {
+                            firstZeroReadElapsedMs = nowElapsed
+                        } else if (nowElapsed - firstZeroReadElapsedMs >= 3500L) {
+                            throw IllegalStateException(
+                                if (activePreferredDevice != null &&
+                                    MicrophoneDescriptorHelper.isBluetoothType(activePreferredDevice!!.type)
+                                ) {
+                                    "No audio received from Bluetooth microphone. Check headset connection and try 16 kHz."
+                                } else {
+                                    "No audio samples received from selected microphone."
+                                }
+                            )
+                        }
+                        Thread.sleep(15L)
+                    }
                     continue
                 }
+                consecutiveErrorReads = 0
+                firstZeroReadElapsedMs = 0L
 
                 val alignedBytesRead = (bytesRead / frameAlign) * frameAlign
                 if (alignedBytesRead <= 0) continue
@@ -1238,9 +1427,7 @@ class RecordingEngine(
             finalizeCurrentWriter()
             currentFile = null
         } catch (e: Exception) {
-            _state.value = _state.value.copy(
-                errorMessage = e.localizedMessage ?: "Recording stopped unexpectedly."
-            )
+            sessionErrorMessage = e.localizedMessage ?: "Recording stopped unexpectedly."
         } finally {
             captureRunning = false
             paused = false
@@ -1272,7 +1459,7 @@ class RecordingEngine(
 
             try {
                 if (audioRecord?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    audioRecord.stop()
+                    audioRecord?.stop()
                 }
             } catch (_: Exception) {
             }
@@ -1280,6 +1467,7 @@ class RecordingEngine(
                 audioRecord?.release()
             } catch (_: Exception) {
             }
+            bluetoothRouteController.releaseRoute()
 
             scope.launch {
                 recordingRepository.refresh()
@@ -1287,6 +1475,7 @@ class RecordingEngine(
 
             val lastCompletedName = _state.value.lastCompletedSegmentName
             val lastCompletedDur = _state.value.lastCompletedSegmentDurationMs
+            val terminalError = sessionErrorMessage ?: _state.value.errorMessage
             _state.value = RecordingState(
                 status = RecordingStatus.IDLE,
                 continuousNoGap = liveContinuousNoGap,
@@ -1305,7 +1494,8 @@ class RecordingEngine(
                 selectedMicLabel = capabilityProber.resolveMicDisplayLabel(liveSelectedMicKey),
                 audioInputSource = liveAudioInputSource,
                 lastCompletedSegmentName = lastCompletedName,
-                lastCompletedSegmentDurationMs = lastCompletedDur
+                lastCompletedSegmentDurationMs = lastCompletedDur,
+                errorMessage = terminalError
             )
         }
     }

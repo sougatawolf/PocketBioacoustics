@@ -466,10 +466,13 @@ fun MicrophoneOptionsDrawer(
             Spacer(modifier = Modifier.height(6.dp))
 
             Text(
-                text = if (isRecordingActive) {
-                    "Microphone & input processing are locked during active recording."
-                } else {
-                    "${selectedInputSource.label}: ${selectedInputSource.description}"
+                text = when {
+                    isRecordingActive ->
+                        "Microphone & input processing are locked during active recording."
+                    activeOption?.deviceType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ->
+                        "Bluetooth HFP routes via voice channel (up to 16 kHz) when recording starts."
+                    else ->
+                        "${selectedInputSource.label}: ${selectedInputSource.description}"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant

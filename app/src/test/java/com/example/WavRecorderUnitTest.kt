@@ -1,5 +1,6 @@
 package com.example
 
+import android.media.AudioDeviceInfo
 import com.example.audio.AcousticTriggerConfig
 import com.example.audio.AcousticTriggerEvaluator
 import com.example.audio.AiffFileWriter
@@ -1078,19 +1079,28 @@ class WavRecorderUnitTest {
         assertFalse(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(96000, topMicRates))
         assertFalse(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(192000, topMicRates))
 
-        // 2) Bluetooth SCO mic capped at 16 kHz excludes 44.1/48/96 kHz
+        // 2) Bluetooth SCO mic capped at 16 kHz excludes 44.1/48/96 kHz (even when HAL reports empty or >16k)
         val btScoRates = listOf(8000, 16000)
-        assertTrue(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(16000, btScoRates))
-        assertFalse(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(44100, btScoRates))
-        assertFalse(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(48000, btScoRates))
+        assertTrue(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(16000, btScoRates, AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
+        assertFalse(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(44100, btScoRates, AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
+        assertFalse(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(48000, btScoRates, AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
+        assertTrue(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(8000, emptyList(), AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
+        assertTrue(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(16000, emptyList(), AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
+        assertFalse(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(44100, emptyList(), AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
+        assertFalse(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(48000, listOf(48000), AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
+        assertTrue(MicrophoneDescriptorHelper.isBluetoothType(AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
+        assertTrue(MicrophoneDescriptorHelper.isBluetoothType(AudioDeviceInfo.TYPE_BLE_HEADSET))
+        assertFalse(MicrophoneDescriptorHelper.isBluetoothType(AudioDeviceInfo.TYPE_BUILTIN_MIC))
 
         // 3) 192 kHz USB ultrasonic mic permits up to 192 kHz and blocks 320 kHz
         val usbMicRates = listOf(44100, 48000, 96000, 192000)
         assertTrue(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(192000, usbMicRates))
         assertFalse(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(320000, usbMicRates))
 
-        // 4) Empty reported list (AudioFlinger flexible HAL) allows candidate probing
+        // 4) Empty reported list (AudioFlinger flexible HAL) allows candidate probing for non-BT, caps BLE at 48 kHz
         assertTrue(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(96000, emptyList()))
+        assertTrue(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(48000, emptyList(), AudioDeviceInfo.TYPE_BLE_HEADSET))
+        assertFalse(MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(96000, emptyList(), AudioDeviceInfo.TYPE_BLE_HEADSET))
 
         // Snap quality down cleanly when switching from 192 kHz USB mic to 48 kHz built-in mic
         val builtInCaps = AudioCapabilities(

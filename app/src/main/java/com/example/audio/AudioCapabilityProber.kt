@@ -201,6 +201,7 @@ class AudioCapabilityProber(private val context: Context) {
             null
         }
 
+        val targetDeviceType = targetEntry?.device?.type ?: AudioDeviceInfo.TYPE_UNKNOWN
         val targetDeviceRates = targetEntry?.option?.reportedSampleRates.orEmpty()
         val nativeOutputRate = audioManager
             ?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)
@@ -212,7 +213,12 @@ class AudioCapabilityProber(private val context: Context) {
 
         val verifiedRates = mutableListOf<Int>()
         for (rate in AudioQuality.STANDARD_CANDIDATE_RATES) {
-            if (!MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(rate, targetDeviceRates)) {
+            if (!MicrophoneDescriptorHelper.isCandidateRateAllowedForDevice(
+                    rateHz = rate,
+                    explicitDeviceRates = targetDeviceRates,
+                    deviceType = targetDeviceType
+                )
+            ) {
                 continue
             }
 
@@ -234,7 +240,11 @@ class AudioCapabilityProber(private val context: Context) {
                     verifiedRates.add(rate)
                 }
             } else {
-                val allowedPrePermission = if (targetDeviceRates.isNotEmpty()) {
+                val allowedPrePermission = if (targetDeviceType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                    rate <= 16000
+                } else if (targetDeviceType == AudioDeviceInfo.TYPE_BLE_HEADSET && targetDeviceRates.isEmpty()) {
+                    rate <= 48000
+                } else if (targetDeviceRates.isNotEmpty()) {
                     true
                 } else {
                     val ceiling = maxOf(48000, nativeOutputRate ?: 48000)
@@ -247,10 +257,11 @@ class AudioCapabilityProber(private val context: Context) {
         }
 
         if (verifiedRates.isEmpty()) {
-            val fallbackCandidates = if (targetDeviceRates.isNotEmpty()) {
-                targetDeviceRates.filter { it in AudioQuality.STANDARD_CANDIDATE_RATES }
-            } else {
-                listOf(16000, 44100, 48000)
+            val fallbackCandidates = when {
+                targetDeviceType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> listOf(8000, 16000)
+                targetDeviceRates.isNotEmpty() ->
+                    targetDeviceRates.filter { it in AudioQuality.STANDARD_CANDIDATE_RATES }
+                else -> listOf(16000, 44100, 48000)
             }
             val validFallback = fallbackCandidates.filter { rate ->
                 AudioRecord.getMinBufferSize(
@@ -262,7 +273,9 @@ class AudioCapabilityProber(private val context: Context) {
             if (validFallback.isNotEmpty()) {
                 verifiedRates.addAll(validFallback)
             } else {
-                verifiedRates.add(44100)
+                verifiedRates.add(
+                    if (targetDeviceType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) 16000 else 44100
+                )
             }
         }
 
@@ -363,12 +376,25 @@ class AudioCapabilityProber(private val context: Context) {
                 .filter { it in 8000..384000 }
                 .distinct()
                 .sorted()
-            val maxRateLabel = deviceRates.maxOrNull()?.let { rate ->
+            val effectiveMaxRate = when (device.type) {
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO ->
+                    deviceRates.filter { it <= 16000 }.maxOrNull() ?: 16000
+                AudioDeviceInfo.TYPE_BLE_HEADSET ->
+                    deviceRates.filter { it <= 48000 }.maxOrNull()
+                else -> deviceRates.maxOrNull()
+            }
+            val maxRateLabel = effectiveMaxRate?.let { rate ->
                 if (rate % 1000 == 0) "${rate / 1000}k max" else "${rate / 1000f}k max"
-            } ?: "Standard rates"
+            } ?: when (device.type) {
+                AudioDeviceInfo.TYPE_BLE_HEADSET -> "BLE Audio"
+                else -> "Standard rates"
+            }
 
             val detailParts = buildList {
                 add(maxRateLabel)
+                if (device.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                    add("BT HFP")
+                }
                 directionality?.let { add(it) }
                 if (address.isNotBlank() && isBuiltIn && !address.equals("bottom", true)) {
                     add(address)
@@ -428,14 +454,17 @@ class AudioCapabilityProber(private val context: Context) {
         audioSource: Int,
         preferredDevice: AudioDeviceInfo?
     ): Boolean {
-        val sourcesToTry = if (audioSource == MediaRecorder.AudioSource.UNPROCESSED) {
-            listOf(
+        val sourcesToTry = when {
+            preferredDevice?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> listOf(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.MIC
+            )
+            audioSource == MediaRecorder.AudioSource.UNPROCESSED -> listOf(
                 MediaRecorder.AudioSource.UNPROCESSED,
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
                 MediaRecorder.AudioSource.MIC
             )
-        } else {
-            listOf(audioSource, MediaRecorder.AudioSource.MIC).distinct()
+            else -> listOf(audioSource, MediaRecorder.AudioSource.MIC).distinct()
         }
 
         for (source in sourcesToTry) {

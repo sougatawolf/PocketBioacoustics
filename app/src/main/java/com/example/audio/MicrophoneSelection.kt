@@ -93,6 +93,15 @@ object MicrophoneDescriptorHelper {
         return deviceType in SUPPORTED_INPUT_DEVICE_TYPES
     }
 
+    fun isBluetoothType(deviceType: Int): Boolean {
+        return deviceType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+            deviceType == AudioDeviceInfo.TYPE_BLE_HEADSET
+    }
+
+    fun isBluetoothScoType(deviceType: Int): Boolean {
+        return deviceType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+    }
+
     fun buildStableKey(
         deviceType: Int,
         address: String?,
@@ -191,14 +200,25 @@ object MicrophoneDescriptorHelper {
 
     /**
      * Filters candidate rates strictly against the currently selected microphone's reported hardware
-     * sample rates (when reported by Android). When [explicitDeviceRates] is empty (some Android
-     * HALs return int[0] to indicate AudioFlinger-supported rates), all candidate rates remain eligible
-     * for live AudioRecord initialization probing.
+     * sample rates (when reported by Android) and link transport limits (e.g. Bluetooth SCO HFP
+     * caps at 16 kHz wideband speech). When [explicitDeviceRates] is empty on non-Bluetooth
+     * HALs, AudioFlinger-supported rates remain eligible for live AudioRecord probing.
      */
     fun isCandidateRateAllowedForDevice(
         rateHz: Int,
-        explicitDeviceRates: List<Int>
+        explicitDeviceRates: List<Int>,
+        deviceType: Int = AudioDeviceInfo.TYPE_UNKNOWN
     ): Boolean {
+        if (deviceType == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+            val maxSco = explicitDeviceRates
+                .filter { it <= 16000 }
+                .maxOrNull()
+                ?: 16000
+            return rateHz <= maxSco
+        }
+        if (deviceType == AudioDeviceInfo.TYPE_BLE_HEADSET && explicitDeviceRates.isEmpty()) {
+            return rateHz <= 48000
+        }
         if (explicitDeviceRates.isEmpty()) return true
         val maxExplicit = explicitDeviceRates.maxOrNull() ?: return true
         if (rateHz > maxExplicit) return false

@@ -4,6 +4,7 @@ import android.app.Application
 import com.example.audio.AudioCapabilityProber
 import com.example.audio.AudioPlaybackManager
 import com.example.audio.BatteryMonitor
+import com.example.audio.BluetoothAudioRouteController
 import com.example.audio.GpsTagManager
 import com.example.audio.RecordingEngine
 import com.example.audio.StorageMonitor
@@ -20,6 +21,9 @@ class WaveLoopApplication : Application() {
         private set
 
     lateinit var capabilityProber: AudioCapabilityProber
+        private set
+
+    lateinit var bluetoothAudioRouteController: BluetoothAudioRouteController
         private set
 
     lateinit var batteryMonitor: BatteryMonitor
@@ -45,10 +49,17 @@ class WaveLoopApplication : Application() {
         preferencesRepository = RecorderPreferencesRepository(this)
         recordingRepository = RecordingRepository(this)
         capabilityProber = AudioCapabilityProber(this)
+        bluetoothAudioRouteController = BluetoothAudioRouteController(this)
         batteryMonitor = BatteryMonitor(this)
         storageMonitor = StorageMonitor(recordingRepository)
         gpsTagManager = GpsTagManager(this)
-        recordingEngine = RecordingEngine(recordingRepository, batteryMonitor, gpsTagManager, capabilityProber)
+        recordingEngine = RecordingEngine(
+            recordingRepository,
+            batteryMonitor,
+            gpsTagManager,
+            capabilityProber,
+            bluetoothAudioRouteController
+        )
         playbackManager = AudioPlaybackManager(this)
         updateChecker = GitHubUpdateChecker(this)
     }
