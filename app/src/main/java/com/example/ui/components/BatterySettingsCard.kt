@@ -227,6 +227,8 @@ fun BatterySettingsCard(
     thresholdPercent: Int,
     onProtectionChanged: (Boolean) -> Unit,
     onThresholdChanged: (Int) -> Unit,
+    batterySaverActive: Boolean = false,
+    batterySaverReasonLabel: String? = null,
     onDismiss: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -519,6 +521,87 @@ fun BatterySettingsCard(
                     Icon(
                         imageVector = Icons.Rounded.Add,
                         contentDescription = "Increase battery threshold"
+                    )
+                }
+            }
+
+            // Bottom Read-Only Notice: Automatic Battery Saver
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = if (batterySaverActive) {
+                    MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerLow
+                },
+                border = BorderStroke(
+                    1.dp,
+                    if (batterySaverActive) {
+                        MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                    }
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("auto_battery_saver_info")
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Bolt,
+                                contentDescription = null,
+                                tint = if (batterySaverActive) {
+                                    MaterialTheme.colorScheme.tertiary
+                                } else {
+                                    MaterialTheme.colorScheme.secondary
+                                },
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Automatic Battery Saver",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (batterySaverActive) {
+                                MaterialTheme.colorScheme.tertiary
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            }
+                        ) {
+                            Text(
+                                text = if (batterySaverActive) {
+                                    batterySaverReasonLabel ?: "Active"
+                                } else {
+                                    "Auto"
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = if (batterySaverActive) {
+                                    MaterialTheme.colorScheme.onTertiary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Battery Saver turns on automatically when the screen is off or after 2 minutes of continuous recording without changing recording quality.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }

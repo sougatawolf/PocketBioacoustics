@@ -165,7 +165,7 @@ class RecordingService : Service() {
             else -> "Recording WAV • Segment #${state.segmentNumber}"
         }
 
-        val body = when {
+        val baseBody = when {
             isLowBatteryPaused ->
                 "Battery at $batteryLevel% (< ${state.minBatteryThresholdPercent}% limit). WAV saved safely."
             isScheduleWaiting -> {
@@ -200,6 +200,11 @@ class RecordingService : Service() {
             state.continuousNoGap ->
                 "$segElapsed / $recDurationText • Continuous WAV loop"
             else -> "$segElapsed / $recDurationText • Then wait $intervalText"
+        }
+        val body = if (state.batterySaverActive && !isLowBatteryPaused) {
+            "$baseBody • Battery Saver"
+        } else {
+            baseBody
         }
 
         val pauseResumeAction = when {

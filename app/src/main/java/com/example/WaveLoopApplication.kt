@@ -7,6 +7,7 @@ import com.example.audio.BatteryMonitor
 import com.example.audio.BluetoothAudioRouteController
 import com.example.audio.GpsTagManager
 import com.example.audio.RecordingEngine
+import com.example.audio.ScreenStateObserver
 import com.example.audio.StorageMonitor
 import com.example.data.RecorderPreferencesRepository
 import com.example.data.RecordingRepository
@@ -27,6 +28,9 @@ class WaveLoopApplication : Application() {
         private set
 
     lateinit var batteryMonitor: BatteryMonitor
+        private set
+
+    lateinit var screenStateObserver: ScreenStateObserver
         private set
 
     lateinit var storageMonitor: StorageMonitor
@@ -51,6 +55,7 @@ class WaveLoopApplication : Application() {
         capabilityProber = AudioCapabilityProber(this)
         bluetoothAudioRouteController = BluetoothAudioRouteController(this)
         batteryMonitor = BatteryMonitor(this)
+        screenStateObserver = ScreenStateObserver(this)
         storageMonitor = StorageMonitor(recordingRepository)
         gpsTagManager = GpsTagManager(this)
         recordingEngine = RecordingEngine(
@@ -58,7 +63,8 @@ class WaveLoopApplication : Application() {
             batteryMonitor,
             gpsTagManager,
             capabilityProber,
-            bluetoothAudioRouteController
+            bluetoothAudioRouteController,
+            screenStateObserver
         )
         playbackManager = AudioPlaybackManager(this)
         updateChecker = GitHubUpdateChecker(this)

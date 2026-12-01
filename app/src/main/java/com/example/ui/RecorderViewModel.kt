@@ -999,6 +999,10 @@ class RecorderViewModel(
         }
     }
 
+    fun wakeBatterySaverUi() {
+        recordingEngine.notifyUserInteractionWake()
+    }
+
     fun clearTransientMessage() {
         _transientMessage.value = null
         recordingEngine.clearError()

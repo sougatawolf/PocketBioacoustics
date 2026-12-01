@@ -591,6 +591,8 @@ fun RecorderScreen(
                             thresholdPercent = recordingState.minBatteryThresholdPercent,
                             onProtectionChanged = onBatteryProtectionChanged,
                             onThresholdChanged = onBatteryThresholdChanged,
+                            batterySaverActive = recordingState.batterySaverActive,
+                            batterySaverReasonLabel = recordingState.batterySaverReasonLabel,
                             onDismiss = { showBatteryGuardDialog = false }
                         )
                     }
@@ -774,16 +776,23 @@ private fun StudioBrandHeader(
     batteryUsageEstimate: BatteryUsageEstimate,
     onOpenAuthorNote: () -> Unit
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "rec_pulse")
-    val pulseAlpha by infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.25f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(700),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "rec_dot_alpha"
-    )
+    val shouldAnimateDot = !recordingState.batterySaverUiDimmed &&
+        (recordingState.status == RecordingStatus.RECORDING ||
+            recordingState.status == RecordingStatus.ARMED_TRIGGER)
+    val pulseAlpha = if (shouldAnimateDot) {
+        val infiniteTransition = rememberInfiniteTransition(label = "rec_pulse")
+        infiniteTransition.animateFloat(
+            initialValue = 1f,
+            targetValue = 0.25f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(700),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "rec_dot_alpha"
+        ).value
+    } else {
+        1f
+    }
 
     Row(
         modifier = Modifier

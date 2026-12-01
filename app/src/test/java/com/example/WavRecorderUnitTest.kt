@@ -13,6 +13,8 @@ import com.example.audio.AudioMetadataParser
 import com.example.audio.AudioQuality
 import com.example.audio.AudioSegmentWriterFactory
 import com.example.audio.BatteryPowerEstimator
+import com.example.audio.BatterySaverPolicy
+import com.example.audio.BatterySaverReason
 import com.example.audio.BatterySnapshot
 import com.example.audio.FlacFileWriter
 import com.example.audio.FlacFormat
@@ -1155,5 +1157,83 @@ class WavRecorderUnitTest {
         // Skip from middle immediately ends tour
         val mid = UiTourNavigator.next(UiTourNavigator.start())
         assertFalse(UiTourNavigator.skip(mid).isActive)
+    }
+
+    @Test
+    fun batterySaverPolicy_activatesOnScreenOffOrTwoMinContinuousAndRespectsWakeWindow() {
+        // 1. Idle session never activates Battery Saver
+        val idleEval = BatterySaverPolicy.evaluate(
+            isSessionActive = false,
+            isScreenOn = false,
+            continuousRecordingElapsedMs = 300_000L,
+            isTemporarilyAwake = false
+        )
+        assertFalse(idleEval.isActive)
+        assertFalse(idleEval.shouldDimUi)
+        assertEquals(BatterySaverReason.NONE, idleEval.reason)
+
+        // 2. Active recording with screen on under 2 minutes stays at full 20 Hz UI cadence
+        val shortEval = BatterySaverPolicy.evaluate(
+            isSessionActive = true,
+            isScreenOn = true,
+            continuousRecordingElapsedMs = 119_999L,
+            isTemporarilyAwake = false
+        )
+        assertFalse(shortEval.isActive)
+        assertFalse(shortEval.shouldDimUi)
+        assertEquals(BatterySaverPolicy.NORMAL_UI_EMIT_INTERVAL_MS, shortEval.uiEmitIntervalMs)
+        assertEquals(BatterySaverPolicy.NORMAL_BATTERY_REFRESH_INTERVAL_MS, shortEval.batteryRefreshIntervalMs)
+        assertTrue(shortEval.analyzeSpectrogramEveryChunk)
+
+        // 3. Reaches 2 minutes continuous recording with screen on -> Battery Saver + UI Dimming active
+        val prolongedEval = BatterySaverPolicy.evaluate(
+            isSessionActive = true,
+            isScreenOn = true,
+            continuousRecordingElapsedMs = BatterySaverPolicy.PROLONGED_CONTINUOUS_THRESHOLD_MS,
+            isTemporarilyAwake = false
+        )
+        assertTrue(prolongedEval.isActive)
+        assertTrue(prolongedEval.shouldDimUi)
+        assertEquals(BatterySaverReason.PROLONGED_CONTINUOUS, prolongedEval.reason)
+        assertEquals(BatterySaverPolicy.DIMMED_UI_EMIT_INTERVAL_MS, prolongedEval.uiEmitIntervalMs)
+        assertEquals(BatterySaverPolicy.SAVER_BATTERY_REFRESH_INTERVAL_MS, prolongedEval.batteryRefreshIntervalMs)
+        assertFalse(prolongedEval.analyzeSpectrogramEveryChunk)
+
+        // 4. Tap-to-wake temporarily restores full responsiveness while screen is on
+        val wokenEval = BatterySaverPolicy.evaluate(
+            isSessionActive = true,
+            isScreenOn = true,
+            continuousRecordingElapsedMs = 180_000L,
+            isTemporarilyAwake = true
+        )
+        assertFalse(wokenEval.isActive)
+        assertFalse(wokenEval.shouldDimUi)
+        assertEquals(BatterySaverPolicy.NORMAL_UI_EMIT_INTERVAL_MS, wokenEval.uiEmitIntervalMs)
+        assertTrue(wokenEval.analyzeSpectrogramEveryChunk)
+
+        // 5. Screen off engages Battery Saver immediately even at 0 ms and overrides tap-to-wake
+        val screenOffEval = BatterySaverPolicy.evaluate(
+            isSessionActive = true,
+            isScreenOn = false,
+            continuousRecordingElapsedMs = 0L,
+            isTemporarilyAwake = true
+        )
+        assertTrue(screenOffEval.isActive)
+        assertFalse(screenOffEval.shouldDimUi)
+        assertEquals(BatterySaverReason.SCREEN_OFF, screenOffEval.reason)
+        assertEquals(BatterySaverPolicy.SCREEN_OFF_UI_EMIT_INTERVAL_MS, screenOffEval.uiEmitIntervalMs)
+        assertEquals(BatterySaverPolicy.SAVER_BATTERY_REFRESH_INTERVAL_MS, screenOffEval.batteryRefreshIntervalMs)
+        assertFalse(screenOffEval.analyzeSpectrogramEveryChunk)
+
+        // 6. Paused prolonged recording keeps throttling active without dimming foreground controls
+        val pausedEval = BatterySaverPolicy.evaluate(
+            isSessionActive = true,
+            isScreenOn = true,
+            continuousRecordingElapsedMs = 180_000L,
+            isTemporarilyAwake = false,
+            isPaused = true
+        )
+        assertTrue(pausedEval.isActive)
+        assertFalse(pausedEval.shouldDimUi)
     }
 }

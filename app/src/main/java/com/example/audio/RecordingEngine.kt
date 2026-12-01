@@ -68,6 +68,10 @@ data class RecordingState(
     val selectedMicKey: String = MicrophoneOption.KEY_AUTO,
     val selectedMicLabel: String? = null,
     val audioInputSource: AudioInputSource = AudioInputSource.MIC,
+    val batterySaverActive: Boolean = false,
+    val batterySaverUiDimmed: Boolean = false,
+    val batterySaverReasonLabel: String? = null,
+    val continuousRecordingElapsedMs: Long = 0L,
     val errorMessage: String? = null
 ) {
     val triggerAutoStopRemainingMs: Long
@@ -110,7 +114,8 @@ class RecordingEngine(
     private val batteryMonitor: BatteryMonitor,
     private val gpsTagManager: GpsTagManager,
     private val capabilityProber: AudioCapabilityProber,
-    private val bluetoothRouteController: BluetoothAudioRouteController
+    private val bluetoothRouteController: BluetoothAudioRouteController,
+    private val screenStateObserver: ScreenStateObserver
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -128,6 +133,14 @@ class RecordingEngine(
 
     @Volatile
     private var triggerNextNowRequested = false
+
+    @Volatile
+    private var wakeUntilElapsedMs = 0L
+
+    @Volatile
+    private var forceImmediateUiEmit = false
+
+    private val waitWakeLock = Object()
 
     @Volatile
     private var liveIntervalSeconds = RecorderSettings.DEFAULT_INTERVAL_SECONDS
@@ -182,6 +195,69 @@ class RecordingEngine(
 
     private var captureThread: Thread? = null
     private val stateLock = Any()
+
+    init {
+        screenStateObserver.setOnScreenStateChangedListener { isScreenOn ->
+            if (!captureRunning) return@setOnScreenStateChangedListener
+            forceImmediateUiEmit = true
+            if (!isScreenOn) {
+                wakeUntilElapsedMs = 0L
+                _state.value = _state.value.copy(
+                    batterySaverActive = true,
+                    batterySaverUiDimmed = false,
+                    batterySaverReasonLabel = BatterySaverEvaluation(
+                        isActive = true,
+                        reason = BatterySaverReason.SCREEN_OFF
+                    ).reasonLabel
+                )
+            } else {
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val eval = BatterySaverPolicy.evaluate(
+                    isSessionActive = true,
+                    isScreenOn = true,
+                    continuousRecordingElapsedMs = _state.value.continuousRecordingElapsedMs,
+                    isTemporarilyAwake = nowElapsed < wakeUntilElapsedMs,
+                    isPaused = paused
+                )
+                _state.value = _state.value.copy(
+                    batterySaverActive = eval.isActive,
+                    batterySaverUiDimmed = eval.shouldDimUi,
+                    batterySaverReasonLabel = eval.reasonLabel
+                )
+            }
+            wakeCaptureWaiters()
+        }
+    }
+
+    private fun wakeCaptureWaiters() {
+        synchronized(waitWakeLock) {
+            waitWakeLock.notifyAll()
+        }
+    }
+
+    private fun sleepInterruptibly(ms: Long) {
+        if (ms <= 0L || !captureRunning) return
+        synchronized(waitWakeLock) {
+            try {
+                waitWakeLock.wait(ms)
+            } catch (_: InterruptedException) {
+            }
+        }
+    }
+
+    fun notifyUserInteractionWake(durationMs: Long = BatterySaverPolicy.TAP_TO_WAKE_DURATION_MS) {
+        if (!captureRunning) return
+        wakeUntilElapsedMs = SystemClock.elapsedRealtime() + durationMs.coerceAtLeast(1000L)
+        forceImmediateUiEmit = true
+        if (_state.value.batterySaverUiDimmed || _state.value.batterySaverActive) {
+            _state.value = _state.value.copy(
+                batterySaverActive = false,
+                batterySaverUiDimmed = false,
+                batterySaverReasonLabel = null
+            )
+        }
+        wakeCaptureWaiters()
+    }
 
     fun syncIdleSettings(settings: RecorderSettings) {
         liveIntervalSeconds = settings.intervalSeconds
@@ -378,7 +454,18 @@ class RecordingEngine(
             paused = false
             manualSplitRequested = false
             triggerNextNowRequested = false
+            wakeUntilElapsedMs = 0L
+            forceImmediateUiEmit = true
             captureRunning = true
+
+            val initialScreenOn = screenStateObserver.isScreenOnNow()
+            val initialSaverEval = BatterySaverPolicy.evaluate(
+                isSessionActive = true,
+                isScreenOn = initialScreenOn,
+                continuousRecordingElapsedMs = 0L,
+                isTemporarilyAwake = false,
+                isPaused = false
+            )
 
             _state.value = RecordingState(
                 status = when {
@@ -413,7 +500,11 @@ class RecordingEngine(
                 triggerConfig = sessionTriggerCfg,
                 selectedMicKey = sessionMicKey,
                 selectedMicLabel = sessionMicLabel,
-                audioInputSource = sessionInputSource
+                audioInputSource = sessionInputSource,
+                batterySaverActive = initialSaverEval.isActive,
+                batterySaverUiDimmed = initialSaverEval.shouldDimUi,
+                batterySaverReasonLabel = initialSaverEval.reasonLabel,
+                continuousRecordingElapsedMs = 0L
             )
 
             if (sessionGpsMode == GpsTagMode.ONE_TIME) {
@@ -487,12 +578,15 @@ class RecordingEngine(
     fun pauseSession() {
         if (!captureRunning) return
         paused = true
+        forceImmediateUiEmit = true
         if (_state.value.status != RecordingStatus.PAUSED_LOW_BATTERY) {
             _state.value = _state.value.copy(
                 status = RecordingStatus.PAUSED,
-                currentLevelDb = RecordingState.MIN_DB
+                currentLevelDb = RecordingState.MIN_DB,
+                batterySaverUiDimmed = false
             )
         }
+        wakeCaptureWaiters()
     }
 
     fun resumeSession() {
@@ -509,6 +603,7 @@ class RecordingEngine(
             return
         }
         paused = false
+        forceImmediateUiEmit = true
         val current = _state.value
         val currentStatus = when {
             current.currentFileName == null && current.nextScheduleWindowStartMinute != null ->
@@ -520,16 +615,20 @@ class RecordingEngine(
             else -> RecordingStatus.RECORDING
         }
         _state.value = current.copy(status = currentStatus)
+        wakeCaptureWaiters()
     }
 
     fun requestManualSplit() {
         if (!captureRunning) return
         manualSplitRequested = true
+        wakeCaptureWaiters()
     }
 
     fun triggerNextCycleNow() {
         if (!captureRunning) return
         triggerNextNowRequested = true
+        forceImmediateUiEmit = true
+        wakeCaptureWaiters()
     }
 
     fun stopSession() {
@@ -540,6 +639,7 @@ class RecordingEngine(
             paused = false
             threadToJoin = captureThread
         }
+        wakeCaptureWaiters()
         try {
             threadToJoin?.join(2000L)
         } catch (_: InterruptedException) {
@@ -764,13 +864,14 @@ class RecordingEngine(
             var segmentNumber = 1
             var completedSegments = 0
             var totalSessionPcmBytes = 0L
+            var continuousActivePcmBytes = 0L
             val buffer = ByteArray(readBufferSize)
             val waveform = FloatArray(RecordingState.WAVEFORM_BAR_COUNT)
             val spectrogramHistory = ArrayDeque<List<Float>>(SpectrogramAnalyzer.SPECTROGRAM_COLUMN_COUNT)
             val lowCutFilter = LowCutFilter()
             var peakFreqHz = 0
             var peakDb = RecordingState.MIN_DB
-            var lastUiEmitTimeMs = 0L
+            var lastUiEmitElapsedMs = 0L
             var isHardwareRecording = false
             var consecutiveErrorReads = 0
             var firstZeroReadElapsedMs = 0L
@@ -849,9 +950,22 @@ class RecordingEngine(
 
             var lastBatteryRefreshMs = 0L
 
-            fun checkLowBattery(): Boolean {
+            fun evaluateSaverNow(): BatterySaverEvaluation {
                 val nowElapsed = SystemClock.elapsedRealtime()
-                val snap = if (nowElapsed - lastBatteryRefreshMs >= 1500L) {
+                val continuousMs = (continuousActivePcmBytes * 1000L) /
+                    quality.bytesPerSecond.coerceAtLeast(1L)
+                return BatterySaverPolicy.evaluate(
+                    isSessionActive = captureRunning,
+                    isScreenOn = screenStateObserver.isScreenOnNow(),
+                    continuousRecordingElapsedMs = continuousMs,
+                    isTemporarilyAwake = nowElapsed < wakeUntilElapsedMs,
+                    isPaused = paused
+                )
+            }
+
+            fun checkLowBattery(refreshIntervalMs: Long = BatterySaverPolicy.NORMAL_BATTERY_REFRESH_INTERVAL_MS): Boolean {
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val snap = if (nowElapsed - lastBatteryRefreshMs >= refreshIntervalMs) {
                     lastBatteryRefreshMs = nowElapsed
                     batteryMonitor.refreshSnapshot()
                 } else {
@@ -866,12 +980,15 @@ class RecordingEngine(
 
             fun waitWhileLowBattery() {
                 while (captureRunning) {
-                    val lowBattery = checkLowBattery()
+                    val saverEval = evaluateSaverNow()
+                    val lowBattery = checkLowBattery(saverEval.batteryRefreshIntervalMs)
                     if (!lowBattery && !paused) {
                         return
                     }
                     stopHardwareIfRecording()
                     waveform.fill(0f)
+                    val continuousMs = (continuousActivePcmBytes * 1000L) /
+                        quality.bytesPerSecond.coerceAtLeast(1L)
                     _state.value = _state.value.copy(
                         status = if (lowBattery) {
                             RecordingStatus.PAUSED_LOW_BATTERY
@@ -894,15 +1011,26 @@ class RecordingEngine(
                         currentFileName = null,
                         currentFileBytes = 0L,
                         amplitudes = waveform.toList(),
-                        currentLevelDb = RecordingState.MIN_DB
+                        currentLevelDb = RecordingState.MIN_DB,
+                        batterySaverActive = saverEval.isActive,
+                        batterySaverUiDimmed = saverEval.shouldDimUi,
+                        batterySaverReasonLabel = saverEval.reasonLabel,
+                        continuousRecordingElapsedMs = continuousMs
                     )
-                    Thread.sleep(400L)
+                    sleepInterruptibly(
+                        if (saverEval.isActive) {
+                            BatterySaverPolicy.SAVER_LOW_BATTERY_SLEEP_MS
+                        } else {
+                            400L
+                        }
+                    )
                 }
             }
 
             fun waitUntilScheduleActive() {
                 while (captureRunning) {
-                    if (checkLowBattery()) {
+                    val saverEval = evaluateSaverNow()
+                    if (checkLowBattery(saverEval.batteryRefreshIntervalMs)) {
                         waitWhileLowBattery()
                         if (!captureRunning) return
                     }
@@ -916,6 +1044,8 @@ class RecordingEngine(
                     waveform.fill(0f)
                     val waitMs = if (activeNow) 0L else schedule.millisUntilNextWindow(cal)
                     val nextStartMin = if (activeNow) null else schedule.nextWindowStartMinute(cal)
+                    val continuousMs = (continuousActivePcmBytes * 1000L) /
+                        quality.bytesPerSecond.coerceAtLeast(1L)
                     _state.value = _state.value.copy(
                         status = if (paused) {
                             RecordingStatus.PAUSED
@@ -938,9 +1068,19 @@ class RecordingEngine(
                         currentFileName = null,
                         currentFileBytes = 0L,
                         amplitudes = waveform.toList(),
-                        currentLevelDb = RecordingState.MIN_DB
+                        currentLevelDb = RecordingState.MIN_DB,
+                        batterySaverActive = saverEval.isActive,
+                        batterySaverUiDimmed = saverEval.shouldDimUi,
+                        batterySaverReasonLabel = saverEval.reasonLabel,
+                        continuousRecordingElapsedMs = continuousMs
                     )
-                    Thread.sleep(200L)
+                    sleepInterruptibly(
+                        if (saverEval.isActive) {
+                            saverEval.waitLoopSleepMs
+                        } else {
+                            200L
+                        }
+                    )
                 }
             }
 
@@ -998,12 +1138,15 @@ class RecordingEngine(
                             stopHardwareIfRecording()
                             waveform.fill(0f)
                             triggerNextNowRequested = false
+                            continuousActivePcmBytes = 0L
 
                             var waitElapsedMs = 0L
                             var lastTickMs = SystemClock.elapsedRealtime()
+                            var lastWaitUiEmitMs = 0L
 
                             while (captureRunning && !triggerNextNowRequested && !liveContinuousNoGap) {
-                                if (checkLowBattery()) {
+                                val waitSaverEval = evaluateSaverNow()
+                                if (checkLowBattery(waitSaverEval.batteryRefreshIntervalMs)) {
                                     waitWhileLowBattery()
                                     lastTickMs = SystemClock.elapsedRealtime()
                                     if (!captureRunning) break
@@ -1020,42 +1163,55 @@ class RecordingEngine(
                                 val intervalTargetMs = liveIntervalSeconds.toLong() * 1000L
                                 val waitRemaining = (intervalTargetMs - waitElapsedMs).coerceAtLeast(0L)
 
-                                _state.value = _state.value.copy(
-                                    status = if (paused) RecordingStatus.PAUSED else RecordingStatus.WAITING_INTERVAL,
-                                    continuousNoGap = liveContinuousNoGap,
-                                    schedule = liveSchedule,
-                                    batteryProtectionEnabled = liveBatteryProtectionEnabled,
-                                    minBatteryThresholdPercent = liveMinBatteryThresholdPercent,
-                                    nextScheduleWindowStartMinute = null,
-                                    segmentNumber = segmentNumber,
-                                    completedSegmentsInSession = completedSegments,
-                                    currentSegmentElapsedMs = 0L,
-                                    totalSessionElapsedMs = (totalSessionPcmBytes * 1000L) / quality.bytesPerSecond,
-                                    nextCycleCountdownMs = waitRemaining,
-                                    targetRecordingDurationSeconds = liveRecordingDurationSeconds,
-                                    targetIntervalSeconds = liveIntervalSeconds,
-                                    currentFileName = null,
-                                    currentFileBytes = 0L,
-                                    amplitudes = waveform.toList(),
-                                    currentLevelDb = RecordingState.MIN_DB,
-                                    triggerConfig = liveTriggerConfig.normalizedForSampleRate(quality.sampleRateHz),
-                                    triggerBandLevelDb = RecordingState.MIN_DB,
-                                    triggerSilenceElapsedMs = 0L,
-                                    triggerPreRecordBufferedMs = 0L
-                                )
+                                if (forceImmediateUiEmit ||
+                                    waitRemaining == 0L ||
+                                    (nowTickMs - lastWaitUiEmitMs >= waitSaverEval.uiEmitIntervalMs)
+                                ) {
+                                    forceImmediateUiEmit = false
+                                    lastWaitUiEmitMs = nowTickMs
+                                    _state.value = _state.value.copy(
+                                        status = if (paused) RecordingStatus.PAUSED else RecordingStatus.WAITING_INTERVAL,
+                                        continuousNoGap = liveContinuousNoGap,
+                                        schedule = liveSchedule,
+                                        batteryProtectionEnabled = liveBatteryProtectionEnabled,
+                                        minBatteryThresholdPercent = liveMinBatteryThresholdPercent,
+                                        nextScheduleWindowStartMinute = null,
+                                        segmentNumber = segmentNumber,
+                                        completedSegmentsInSession = completedSegments,
+                                        currentSegmentElapsedMs = 0L,
+                                        totalSessionElapsedMs = (totalSessionPcmBytes * 1000L) / quality.bytesPerSecond,
+                                        nextCycleCountdownMs = waitRemaining,
+                                        targetRecordingDurationSeconds = liveRecordingDurationSeconds,
+                                        targetIntervalSeconds = liveIntervalSeconds,
+                                        currentFileName = null,
+                                        currentFileBytes = 0L,
+                                        amplitudes = waveform.toList(),
+                                        currentLevelDb = RecordingState.MIN_DB,
+                                        triggerConfig = liveTriggerConfig.normalizedForSampleRate(quality.sampleRateHz),
+                                        triggerBandLevelDb = RecordingState.MIN_DB,
+                                        triggerSilenceElapsedMs = 0L,
+                                        triggerPreRecordBufferedMs = 0L,
+                                        batterySaverActive = waitSaverEval.isActive,
+                                        batterySaverUiDimmed = waitSaverEval.shouldDimUi,
+                                        batterySaverReasonLabel = waitSaverEval.reasonLabel,
+                                        continuousRecordingElapsedMs = 0L
+                                    )
+                                }
 
                                 if (waitRemaining == 0L) break
-                                Thread.sleep(minOf(150L, waitRemaining))
+                                sleepInterruptibly(minOf(waitSaverEval.waitLoopSleepMs, waitRemaining))
                             }
 
                             if (!captureRunning) break
                             triggerNextNowRequested = false
                         }
 
-                        if (checkLowBattery()) {
+                        val postSegmentSaverEval = evaluateSaverNow()
+                        if (checkLowBattery(postSegmentSaverEval.batteryRefreshIntervalMs)) {
                             stopHardwareIfRecording()
                             ringBuffer.clear()
                             silenceElapsedMs = 0L
+                            continuousActivePcmBytes = 0L
                             waitWhileLowBattery()
                             if (!captureRunning) break
                         }
@@ -1064,6 +1220,7 @@ class RecordingEngine(
                             stopHardwareIfRecording()
                             ringBuffer.clear()
                             silenceElapsedMs = 0L
+                            continuousActivePcmBytes = 0L
                             waitUntilScheduleActive()
                             if (!captureRunning) break
                         }
@@ -1129,12 +1286,14 @@ class RecordingEngine(
             startHardwareRecordingOrThrow()
 
             while (captureRunning) {
-                if (checkLowBattery()) {
+                val loopSaverEval = evaluateSaverNow()
+                if (checkLowBattery(loopSaverEval.batteryRefreshIntervalMs)) {
                     stopHardwareIfRecording()
                     val savedSomething = finalizeCurrentWriter()
                     currentFile = null
                     ringBuffer.clear()
                     silenceElapsedMs = 0L
+                    continuousActivePcmBytes = 0L
                     waitWhileLowBattery()
                     if (!captureRunning) break
                     waitUntilScheduleActive()
@@ -1146,6 +1305,7 @@ class RecordingEngine(
                         openNextWriter()
                     }
                     startHardwareRecordingOrThrow()
+                    val resumedEval = evaluateSaverNow()
                     _state.value = _state.value.copy(
                         status = if (liveTriggerConfig.enabled) {
                             RecordingStatus.ARMED_TRIGGER
@@ -1164,14 +1324,20 @@ class RecordingEngine(
                         currentFileBytes = writer?.estimatedFileBytes ?: 0L,
                         triggerConfig = liveTriggerConfig.normalizedForSampleRate(quality.sampleRateHz),
                         triggerSilenceElapsedMs = 0L,
-                        triggerPreRecordBufferedMs = 0L
+                        triggerPreRecordBufferedMs = 0L,
+                        batterySaverActive = resumedEval.isActive,
+                        batterySaverUiDimmed = resumedEval.shouldDimUi,
+                        batterySaverReasonLabel = resumedEval.reasonLabel,
+                        continuousRecordingElapsedMs = 0L
                     )
                     continue
                 }
 
                 if (paused) {
                     stopHardwareIfRecording()
-                    Thread.sleep(60L)
+                    sleepInterruptibly(
+                        if (loopSaverEval.isActive) 300L else 60L
+                    )
                     continue
                 }
 
@@ -1181,6 +1347,7 @@ class RecordingEngine(
                     currentFile = null
                     ringBuffer.clear()
                     silenceElapsedMs = 0L
+                    continuousActivePcmBytes = 0L
                     waitUntilScheduleActive()
                     if (!captureRunning) break
                     if (savedSomething) {
@@ -1190,6 +1357,7 @@ class RecordingEngine(
                         openNextWriter()
                     }
                     startHardwareRecordingOrThrow()
+                    val resumedEval = evaluateSaverNow()
                     _state.value = _state.value.copy(
                         status = if (liveTriggerConfig.enabled) {
                             RecordingStatus.ARMED_TRIGGER
@@ -1208,7 +1376,11 @@ class RecordingEngine(
                         currentFileBytes = writer?.estimatedFileBytes ?: 0L,
                         triggerConfig = liveTriggerConfig.normalizedForSampleRate(quality.sampleRateHz),
                         triggerSilenceElapsedMs = 0L,
-                        triggerPreRecordBufferedMs = 0L
+                        triggerPreRecordBufferedMs = 0L,
+                        batterySaverActive = resumedEval.isActive,
+                        batterySaverUiDimmed = resumedEval.shouldDimUi,
+                        batterySaverReasonLabel = resumedEval.reasonLabel,
+                        continuousRecordingElapsedMs = 0L
                     )
                     continue
                 }
@@ -1340,6 +1512,21 @@ class RecordingEngine(
                 if (!captureRunning) break
 
                 if (isHardwareRecording) {
+                    continuousActivePcmBytes += alignedBytesRead
+                    val continuousElapsedMs = (continuousActivePcmBytes * 1000L) /
+                        quality.bytesPerSecond.coerceAtLeast(1L)
+                    val isScreenOnNow = screenStateObserver.isScreenOnNow()
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    val activeSaverEval = BatterySaverPolicy.evaluate(
+                        isSessionActive = captureRunning,
+                        isScreenOn = isScreenOnNow,
+                        continuousRecordingElapsedMs = continuousElapsedMs,
+                        isTemporarilyAwake = nowElapsed < wakeUntilElapsedMs,
+                        isPaused = paused
+                    )
+                    val shouldEmitUi = forceImmediateUiEmit ||
+                        (nowElapsed - lastUiEmitElapsedMs >= activeSaverEval.uiEmitIntervalMs)
+
                     if (db > peakDb) peakDb = db
                     val normalized = ((db - RecordingState.MIN_DB) / (0f - RecordingState.MIN_DB))
                         .coerceIn(0.02f, 1f)
@@ -1349,16 +1536,20 @@ class RecordingEngine(
 
                     val modeNow = liveVisualizerMode
                     if (modeNow == VisualizerMode.SPECTROGRAM) {
-                        val specCol = SpectrogramAnalyzer.analyzePcmChunk(
-                            pcmBytes = buffer,
-                            lengthBytes = alignedBytesRead,
-                            sampleRateHz = quality.sampleRateHz
-                        )
-                        if (spectrogramHistory.size >= SpectrogramAnalyzer.SPECTROGRAM_COLUMN_COUNT) {
-                            spectrogramHistory.removeFirst()
+                        val shouldAnalyzeDisplaySpectrum = activeSaverEval.analyzeSpectrogramEveryChunk ||
+                            (isScreenOnNow && shouldEmitUi)
+                        if (shouldAnalyzeDisplaySpectrum) {
+                            val specCol = SpectrogramAnalyzer.analyzePcmChunk(
+                                pcmBytes = buffer,
+                                lengthBytes = alignedBytesRead,
+                                sampleRateHz = quality.sampleRateHz
+                            )
+                            if (spectrogramHistory.size >= SpectrogramAnalyzer.SPECTROGRAM_COLUMN_COUNT) {
+                                spectrogramHistory.removeFirst()
+                            }
+                            spectrogramHistory.addLast(specCol.bins)
+                            peakFreqHz = specCol.peakFrequencyHz
                         }
-                        spectrogramHistory.addLast(specCol.bins)
-                        peakFreqHz = specCol.peakFrequencyHz
                     } else {
                         if (spectrogramHistory.isNotEmpty()) {
                             spectrogramHistory.clear()
@@ -1366,9 +1557,9 @@ class RecordingEngine(
                         peakFreqHz = 0
                     }
 
-                    val now = System.currentTimeMillis()
-                    if (now - lastUiEmitTimeMs >= 50L) {
-                        lastUiEmitTimeMs = now
+                    if (shouldEmitUi) {
+                        forceImmediateUiEmit = false
+                        lastUiEmitElapsedMs = nowElapsed
                         val segPcmBytes = writer?.pcmBytesWritten ?: 0L
                         val segFileBytes = writer?.estimatedFileBytes ?: 0L
                         val segElapsedMs = (segPcmBytes * 1000L) / quality.bytesPerSecond
@@ -1418,7 +1609,11 @@ class RecordingEngine(
                                 ringBuffer.bufferedDurationMs(quality.bytesPerSecond)
                             } else {
                                 0L
-                            }
+                            },
+                            batterySaverActive = activeSaverEval.isActive,
+                            batterySaverUiDimmed = activeSaverEval.shouldDimUi,
+                            batterySaverReasonLabel = activeSaverEval.reasonLabel,
+                            continuousRecordingElapsedMs = continuousElapsedMs
                         )
                     }
                 }
