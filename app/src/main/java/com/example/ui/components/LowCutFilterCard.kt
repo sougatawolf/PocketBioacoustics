@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -44,7 +45,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
@@ -58,7 +64,7 @@ import com.example.audio.LowCutFilter
 import kotlin.math.roundToInt
 
 /**
- * Interactive Low-Cut (High-Pass) Filter button placed beside the centered Record button.
+ * Interactive Low-Cut (High-Pass) Filter pod placed symmetrically beside the centered Record button.
  * Tapping opens [LowCutFilterCard] where users can cut low-frequency noise up to 200 Hz.
  */
 @Composable
@@ -69,148 +75,220 @@ fun LowCutFilterButton(
 ) {
     val isActive = cutoffHz > 0
     val isAggressive = cutoffHz >= 120
+    val podShape = RoundedCornerShape(
+        topStart = 20.dp,
+        bottomStart = 20.dp,
+        topEnd = 12.dp,
+        bottomEnd = 12.dp
+    )
     val curveColor = when {
         isAggressive -> MaterialTheme.colorScheme.error
         isActive -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
-    val gridColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+    val glowColor = when {
+        isAggressive -> MaterialTheme.colorScheme.error
+        isActive -> MaterialTheme.colorScheme.tertiary
+        else -> MaterialTheme.colorScheme.secondary
+    }
+    val gridColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)
+    val meterBg = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.65f)
     val containerBg = when {
-        isAggressive -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
-        isActive -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f)
+        isAggressive -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.48f)
+        isActive -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.56f)
         else -> MaterialTheme.colorScheme.surfaceContainerHigh
     }
     val borderStroke = when {
-        isAggressive -> BorderStroke(1.2.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.75f))
-        isActive -> BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.65f))
+        isAggressive -> BorderStroke(1.2.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.72f))
+        isActive -> BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.62f))
         else -> BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     }
+    val glowAlpha = if (isActive) 0.18f else 0.07f
 
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = podShape,
         color = containerBg,
         border = borderStroke,
         modifier = modifier
             .minimumInteractiveComponentSize()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(podShape)
             .clickable(onClick = onClick)
             .testTag("transport_low_cut_button")
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.size(width = 30.dp, height = 28.dp)
-            ) {
-                Canvas(modifier = Modifier.matchParentSize()) {
-                    val w = size.width
-                    val h = size.height
-                    val padX = 2.dp.toPx()
-                    val topY = 6.dp.toPx()
-                    val bottomY = h - 4.dp.toPx()
-                    val passY = topY + 2.dp.toPx()
-
-                    // Baseline axis
-                    drawLine(
-                        color = gridColor,
-                        start = Offset(padX, bottomY),
-                        end = Offset(w - padX, bottomY),
-                        strokeWidth = 1.dp.toPx()
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawBehind {
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                glowColor.copy(alpha = glowAlpha),
+                                Color.Transparent
+                            ),
+                            center = Offset(size.width * 0.5f, size.height * 0.26f),
+                            radius = size.maxDimension * 0.75f
+                        )
                     )
+                }
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.size(width = 42.dp, height = 28.dp)
+                ) {
+                    Canvas(modifier = Modifier.matchParentSize()) {
+                        val w = size.width
+                        val h = size.height
+                        val meterCorner = CornerRadius(7.dp.toPx(), 7.dp.toPx())
 
-                    if (!isActive) {
-                        // Flat bypass curve
-                        drawLine(
-                            color = curveColor,
-                            start = Offset(padX, passY + 3.dp.toPx()),
-                            end = Offset(w - padX, passY + 3.dp.toPx()),
-                            strokeWidth = 2.dp.toPx(),
-                            cap = StrokeCap.Round
+                        // Recessed gauge bezel
+                        drawRoundRect(
+                            color = meterBg,
+                            cornerRadius = meterCorner
                         )
-                    } else {
-                        val frac = ((cutoffHz - LowCutFilter.MIN_ACTIVE_CUTOFF_HZ).toFloat() /
-                            (LowCutFilter.MAX_CUTOFF_HZ - LowCutFilter.MIN_ACTIVE_CUTOFF_HZ).toFloat())
-                            .coerceIn(0f, 1f)
-                        val kneeX = padX + (w - padX * 2f) * (0.28f + frac * 0.40f)
-                        val slopeStartX = (kneeX - w * 0.24f).coerceAtLeast(padX)
-
-                        // Cutoff marker line
-                        drawLine(
-                            color = curveColor.copy(alpha = 0.5f),
-                            start = Offset(kneeX, passY),
-                            end = Offset(kneeX, bottomY),
-                            strokeWidth = 1.2.dp.toPx(),
-                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f))
+                        drawRoundRect(
+                            color = curveColor.copy(alpha = if (isActive) 0.34f else 0.18f),
+                            cornerRadius = meterCorner,
+                            style = Stroke(width = 1.dp.toPx())
                         )
 
-                        // High-pass roll-off curve
-                        val path = Path().apply {
-                            moveTo(slopeStartX, bottomY - 1.dp.toPx())
-                            cubicTo(
-                                slopeStartX + (kneeX - slopeStartX) * 0.45f,
-                                bottomY - 1.dp.toPx(),
-                                kneeX - (kneeX - slopeStartX) * 0.25f,
-                                passY,
-                                kneeX + 2.dp.toPx(),
-                                passY
+                        val padX = 5.dp.toPx()
+                        val topY = 6.dp.toPx()
+                        val bottomY = h - 5.dp.toPx()
+                        val passY = topY + 2.dp.toPx()
+
+                        // Subtle horizontal & vertical scale grid
+                        drawLine(
+                            color = gridColor,
+                            start = Offset(padX, bottomY),
+                            end = Offset(w - padX, bottomY),
+                            strokeWidth = 0.9.dp.toPx()
+                        )
+                        drawLine(
+                            color = gridColor.copy(alpha = 0.2f),
+                            start = Offset(w * 0.5f, topY),
+                            end = Offset(w * 0.5f, bottomY),
+                            strokeWidth = 0.8.dp.toPx()
+                        )
+
+                        if (!isActive) {
+                            // Flat bypass curve
+                            val flatY = (passY + bottomY) * 0.45f
+                            drawLine(
+                                color = curveColor.copy(alpha = 0.85f),
+                                start = Offset(padX, flatY),
+                                end = Offset(w - padX, flatY),
+                                strokeWidth = 2.dp.toPx(),
+                                cap = StrokeCap.Round
                             )
-                            lineTo(w - padX, passY)
+                        } else {
+                            val frac = ((cutoffHz - LowCutFilter.MIN_ACTIVE_CUTOFF_HZ).toFloat() /
+                                (LowCutFilter.MAX_CUTOFF_HZ - LowCutFilter.MIN_ACTIVE_CUTOFF_HZ).toFloat())
+                                .coerceIn(0f, 1f)
+                            val kneeX = padX + (w - padX * 2f) * (0.28f + frac * 0.42f)
+                            val slopeStartX = (kneeX - w * 0.24f).coerceAtLeast(padX)
+
+                            // Cutoff marker line
+                            drawLine(
+                                color = curveColor.copy(alpha = 0.5f),
+                                start = Offset(kneeX, passY),
+                                end = Offset(kneeX, bottomY),
+                                strokeWidth = 1.dp.toPx(),
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(3f, 3f))
+                            )
+
+                            val curvePath = Path().apply {
+                                moveTo(slopeStartX, bottomY - 0.5.dp.toPx())
+                                cubicTo(
+                                    slopeStartX + (kneeX - slopeStartX) * 0.45f,
+                                    bottomY - 0.5.dp.toPx(),
+                                    kneeX - (kneeX - slopeStartX) * 0.25f,
+                                    passY,
+                                    kneeX + 2.dp.toPx(),
+                                    passY
+                                )
+                                lineTo(w - padX, passY)
+                            }
+                            val fillPath = Path().apply {
+                                addPath(curvePath)
+                                lineTo(w - padX, bottomY)
+                                lineTo(slopeStartX, bottomY)
+                                close()
+                            }
+                            drawPath(
+                                path = fillPath,
+                                brush = Brush.verticalGradient(
+                                    colors = listOf(
+                                        curveColor.copy(alpha = 0.32f),
+                                        curveColor.copy(alpha = 0.03f)
+                                    ),
+                                    startY = passY,
+                                    endY = bottomY
+                                )
+                            )
+                            drawPath(
+                                path = curvePath,
+                                color = curveColor,
+                                style = Stroke(
+                                    width = 2.dp.toPx(),
+                                    cap = StrokeCap.Round,
+                                    join = StrokeJoin.Round
+                                )
+                            )
                         }
-                        drawPath(
-                            path = path,
-                            color = curveColor,
-                            style = Stroke(
-                                width = 2.2.dp.toPx(),
-                                cap = StrokeCap.Round,
-                                join = StrokeJoin.Round
+                    }
+
+                    if (isActive) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .size(11.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.error)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PriorityHigh,
+                                contentDescription = "Low-cut caution",
+                                tint = MaterialTheme.colorScheme.onError,
+                                modifier = Modifier.size(8.dp)
                             )
-                        )
+                        }
                     }
                 }
 
-                if (isActive) {
-                    // Subtle exclamation indicator in corner for call-cut caution
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .size(11.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.error)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PriorityHigh,
-                            contentDescription = "Low-cut caution",
-                            tint = MaterialTheme.colorScheme.onError,
-                            modifier = Modifier.size(8.dp)
-                        )
-                    }
-                }
+                Text(
+                    text = if (isActive) "$cutoffHz Hz" else "Off",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                    color = when {
+                        isAggressive -> MaterialTheme.colorScheme.error
+                        isActive -> MaterialTheme.colorScheme.onSurface
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = when {
+                        isAggressive -> "Low Cut • High"
+                        isActive -> "Low Cut • On"
+                        else -> "Low Cut • Flat"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when {
+                        isAggressive -> MaterialTheme.colorScheme.error
+                        isActive -> MaterialTheme.colorScheme.tertiary
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
-
-            Text(
-                text = if (isActive) "$cutoffHz Hz" else "Off",
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                color = when {
-                    isAggressive -> MaterialTheme.colorScheme.error
-                    isActive -> MaterialTheme.colorScheme.onSurface
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                maxLines = 1
-            )
-            Text(
-                text = "Low Cut",
-                style = MaterialTheme.typography.labelSmall,
-                color = when {
-                    isAggressive -> MaterialTheme.colorScheme.error
-                    isActive -> MaterialTheme.colorScheme.tertiary
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                maxLines = 1
-            )
         }
     }
 }

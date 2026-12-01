@@ -1570,7 +1570,11 @@ private fun TransportDeck(
             ) {
                 LowCutFilterButton(
                     cutoffHz = lowCutFilterHz,
-                    onClick = onLowCutClick
+                    onClick = onLowCutClick,
+                    modifier = Modifier
+                        .widthIn(max = 156.dp)
+                        .fillMaxWidth()
+                        .height(88.dp)
                 )
             }
 
@@ -1660,7 +1664,11 @@ private fun TransportDeck(
                 BatteryIconGraphic(
                     estimate = batteryUsageEstimate,
                     protectionEnabled = recordingState.batteryProtectionEnabled,
-                    onClick = onBatteryGuardClick
+                    onClick = onBatteryGuardClick,
+                    modifier = Modifier
+                        .widthIn(max = 156.dp)
+                        .fillMaxWidth()
+                        .height(88.dp)
                 )
             }
         }

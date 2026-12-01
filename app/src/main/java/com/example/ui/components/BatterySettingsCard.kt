@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -43,9 +44,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -75,6 +79,14 @@ fun BatteryIconGraphic(
     val dangerColor = MaterialTheme.colorScheme.primary
     val outlineColor = MaterialTheme.colorScheme.outline
     val surfaceBg = MaterialTheme.colorScheme.surfaceContainerHigh
+    val meterBg = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.65f)
+
+    val podShape = RoundedCornerShape(
+        topStart = 12.dp,
+        bottomStart = 12.dp,
+        topEnd = 20.dp,
+        bottomEnd = 20.dp
+    )
 
     val fillColor = when {
         estimate.isBlockedByThreshold -> dangerColor
@@ -85,15 +97,21 @@ fun BatteryIconGraphic(
     }
 
     val containerBg = if (estimate.isBlockedByThreshold) {
-        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
     } else {
         surfaceBg
     }
 
     val borderStroke = when {
-        estimate.isBlockedByThreshold -> BorderStroke(1.5.dp, dangerColor)
-        protectionEnabled -> BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f))
+        estimate.isBlockedByThreshold -> BorderStroke(1.2.dp, dangerColor.copy(alpha = 0.8f))
+        protectionEnabled -> BorderStroke(1.dp, cautionColor.copy(alpha = 0.48f))
         else -> BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    }
+
+    val glowAlpha = when {
+        estimate.isBlockedByThreshold -> 0.2f
+        estimate.isCharging || protectionEnabled -> 0.14f
+        else -> 0.08f
     }
 
     val runtimeShort = when {
@@ -104,118 +122,161 @@ fun BatteryIconGraphic(
     val guardLabel = if (protectionEnabled) "Min ${estimate.thresholdPercent}%" else "Off"
 
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = podShape,
         color = containerBg,
         border = borderStroke,
         modifier = modifier
             .minimumInteractiveComponentSize()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(podShape)
             .clickable(onClick = onClick)
             .testTag("transport_battery_graphic")
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawBehind {
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                fillColor.copy(alpha = glowAlpha),
+                                Color.Transparent
+                            ),
+                            center = Offset(size.width * 0.5f, size.height * 0.26f),
+                            radius = size.maxDimension * 0.75f
+                        )
+                    )
+                }
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center
         ) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.size(width = 24.dp, height = 28.dp)
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)
             ) {
-                Canvas(modifier = Modifier.matchParentSize()) {
-                    val capWidth = size.width * 0.42f
-                    val capHeight = 3.dp.toPx()
-                    val capLeft = (size.width - capWidth) / 2f
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.size(width = 42.dp, height = 28.dp)
+                ) {
+                    Canvas(modifier = Modifier.matchParentSize()) {
+                        val w = size.width
+                        val h = size.height
 
-                    // Battery top terminal cap
-                    drawRoundRect(
-                        color = outlineColor,
-                        topLeft = Offset(capLeft, 0f),
-                        size = Size(capWidth, capHeight),
-                        cornerRadius = CornerRadius(1.5.dp.toPx(), 1.5.dp.toPx())
-                    )
-
-                    val bodyTop = capHeight + 1.5.dp.toPx()
-                    val bodyHeight = (size.height - bodyTop).coerceAtLeast(8f)
-                    val strokePx = 1.6.dp.toPx()
-                    val innerPad = strokePx + 1.5.dp.toPx()
-
-                    // Battery body outline
-                    drawRoundRect(
-                        color = if (estimate.isBlockedByThreshold) dangerColor else outlineColor,
-                        topLeft = Offset(0f, bodyTop),
-                        size = Size(size.width, bodyHeight),
-                        cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
-                        style = Stroke(width = strokePx)
-                    )
-
-                    // Charge fill bar
-                    val innerWidth = (size.width - innerPad * 2f).coerceAtLeast(2f)
-                    val innerHeight = (bodyHeight - innerPad * 2f).coerceAtLeast(2f)
-                    val levelFrac = (estimate.levelPercent / 100f).coerceIn(0f, 1f)
-                    val fillHeight = (innerHeight * levelFrac).coerceAtLeast(
-                        if (estimate.levelPercent > 0) 2.dp.toPx() else 0f
-                    )
-
-                    if (fillHeight > 0f) {
+                        // Outer recessed instrument bezel matching Low Cut pod
                         drawRoundRect(
-                            color = fillColor,
-                            topLeft = Offset(innerPad, bodyTop + innerPad + (innerHeight - fillHeight)),
-                            size = Size(innerWidth, fillHeight),
-                            cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
+                            color = meterBg,
+                            cornerRadius = CornerRadius(7.dp.toPx(), 7.dp.toPx())
                         )
+                        drawRoundRect(
+                            color = fillColor.copy(alpha = 0.24f),
+                            cornerRadius = CornerRadius(7.dp.toPx(), 7.dp.toPx()),
+                            style = Stroke(width = 1.dp.toPx())
+                        )
+
+                        // Horizontal field-recorder battery gauge inside bezel
+                        val capWidth = 2.6.dp.toPx()
+                        val capGap = 1.2.dp.toPx()
+                        val padX = 5.dp.toPx()
+                        val padY = 6.dp.toPx()
+                        val bodyWidth = (w - padX * 2f - capWidth - capGap).coerceAtLeast(14f)
+                        val bodyHeight = (h - padY * 2f).coerceAtLeast(10f)
+                        val strokePx = 1.4.dp.toPx()
+                        val innerPad = strokePx + 1.4.dp.toPx()
+
+                        // Positive terminal cap on right
+                        val capHeight = bodyHeight * 0.46f
+                        drawRoundRect(
+                            color = if (estimate.isBlockedByThreshold) dangerColor else outlineColor,
+                            topLeft = Offset(padX + bodyWidth + capGap, (h - capHeight) / 2f),
+                            size = Size(capWidth, capHeight),
+                            cornerRadius = CornerRadius(1.2.dp.toPx(), 1.2.dp.toPx())
+                        )
+
+                        // Battery casing outline
+                        drawRoundRect(
+                            color = if (estimate.isBlockedByThreshold) dangerColor else outlineColor,
+                            topLeft = Offset(padX, padY),
+                            size = Size(bodyWidth, bodyHeight),
+                            cornerRadius = CornerRadius(3.5.dp.toPx(), 3.5.dp.toPx()),
+                            style = Stroke(width = strokePx)
+                        )
+
+                        // Charge fill bar (left to right)
+                        val innerWidth = (bodyWidth - innerPad * 2f).coerceAtLeast(2f)
+                        val innerHeight = (bodyHeight - innerPad * 2f).coerceAtLeast(2f)
+                        val levelFrac = (estimate.levelPercent / 100f).coerceIn(0f, 1f)
+                        val fillWidth = (innerWidth * levelFrac).coerceAtLeast(
+                            if (estimate.levelPercent > 0) 2.dp.toPx() else 0f
+                        )
+
+                        if (fillWidth > 0f) {
+                            drawRoundRect(
+                                brush = Brush.horizontalGradient(
+                                    colors = listOf(
+                                        fillColor.copy(alpha = 0.82f),
+                                        fillColor
+                                    ),
+                                    startX = padX + innerPad,
+                                    endX = padX + innerPad + fillWidth
+                                ),
+                                topLeft = Offset(padX + innerPad, padY + innerPad),
+                                size = Size(fillWidth, innerHeight),
+                                cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx())
+                            )
+                        }
+
+                        // Vertical cutoff guard tick line across gauge
+                        if (protectionEnabled) {
+                            val threshFrac = (estimate.thresholdPercent / 100f).coerceIn(0.05f, 0.95f)
+                            val threshX = padX + innerPad + innerWidth * threshFrac
+                            drawLine(
+                                color = cautionColor,
+                                start = Offset(threshX, padY + 0.8.dp.toPx()),
+                                end = Offset(threshX, padY + bodyHeight - 0.8.dp.toPx()),
+                                strokeWidth = 1.5.dp.toPx()
+                            )
+                        }
                     }
 
-                    // Threshold cutoff tick line across battery body
-                    if (protectionEnabled) {
-                        val threshFrac = (estimate.thresholdPercent / 100f).coerceIn(0.05f, 0.95f)
-                        val threshY = bodyTop + innerPad + innerHeight * (1f - threshFrac)
-                        drawLine(
-                            color = cautionColor,
-                            start = Offset(1.dp.toPx(), threshY),
-                            end = Offset(size.width - 1.dp.toPx(), threshY),
-                            strokeWidth = 1.6.dp.toPx()
+                    if (estimate.isCharging) {
+                        Icon(
+                            imageVector = Icons.Rounded.Bolt,
+                            contentDescription = "Charging",
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    } else if (estimate.isBlockedByThreshold) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = "Low battery guard active",
+                            tint = dangerColor,
+                            modifier = Modifier.size(12.dp)
                         )
                     }
                 }
 
-                if (estimate.isCharging) {
-                    Icon(
-                        imageVector = Icons.Rounded.Bolt,
-                        contentDescription = "Charging",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(14.dp)
-                    )
-                } else if (estimate.isBlockedByThreshold) {
-                    Icon(
-                        imageVector = Icons.Rounded.WarningAmber,
-                        contentDescription = "Low battery guard active",
-                        tint = dangerColor,
-                        modifier = Modifier.size(13.dp)
-                    )
-                }
+                Text(
+                    text = "${estimate.levelPercent}% • $runtimeShort",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                    color = if (estimate.isBlockedByThreshold) {
+                        dangerColor
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = if (estimate.isCharging) "CHG • $guardLabel" else "Guard $guardLabel",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when {
+                        estimate.isBlockedByThreshold -> dangerColor
+                        protectionEnabled -> cautionColor
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
-
-            Text(
-                text = "${estimate.levelPercent}% • $runtimeShort",
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                color = if (estimate.isBlockedByThreshold) {
-                    dangerColor
-                } else {
-                    MaterialTheme.colorScheme.onSurface
-                },
-                maxLines = 1
-            )
-            Text(
-                text = if (estimate.isCharging) "CHG • $guardLabel" else "Guard $guardLabel",
-                style = MaterialTheme.typography.labelSmall,
-                color = when {
-                    estimate.isBlockedByThreshold -> dangerColor
-                    protectionEnabled -> cautionColor
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                maxLines = 1
-            )
         }
     }
 }
