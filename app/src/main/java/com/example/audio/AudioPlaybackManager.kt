@@ -6,6 +6,7 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.SystemClock
 import com.example.data.RecordingFile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -246,6 +247,7 @@ class AudioPlaybackManager(private val context: Context) {
 
             try {
                 track.play()
+                var lastPositionEmitMs = 0L
                 while (isActive) {
                     if (!pcmPlaying) {
                         if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
@@ -265,6 +267,7 @@ class AudioPlaybackManager(private val context: Context) {
                             isPlaying = false,
                             positionMs = durationMs
                         )
+                        lastPositionEmitMs = SystemClock.elapsedRealtime()
                         delay(80L)
                         continue
                     }
@@ -272,8 +275,12 @@ class AudioPlaybackManager(private val context: Context) {
                     val written = track.write(pcm, cursor, count)
                     if (written > 0) {
                         val nextCursor = pcmByteCursor.addAndGet(written) and 1.inv()
-                        val posMs = ((nextCursor.toLong() * 1000L) / bytesPerSecond).coerceAtMost(durationMs)
-                        _state.value = _state.value.copy(positionMs = posMs)
+                        val nowMs = SystemClock.elapsedRealtime()
+                        if (nowMs - lastPositionEmitMs >= 67L || nextCursor >= pcm.size) {
+                            lastPositionEmitMs = nowMs
+                            val posMs = ((nextCursor.toLong() * 1000L) / bytesPerSecond).coerceAtMost(durationMs)
+                            _state.value = _state.value.copy(positionMs = posMs)
+                        }
                     } else {
                         delay(20L)
                     }

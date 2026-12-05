@@ -22,6 +22,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -43,6 +44,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.CallSplit
 import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.GpsFixed
@@ -112,6 +114,7 @@ import com.example.audio.AudioInputSource
 import com.example.audio.AudioQuality
 import com.example.audio.BatteryUsageEstimate
 import com.example.audio.BluetoothAudioRouteController
+import com.example.audio.CaptureWorkflowMode
 import com.example.audio.GpsTagMode
 import com.example.audio.MicrophoneDescriptorHelper
 import com.example.audio.RecordingFileFormat
@@ -121,6 +124,7 @@ import com.example.audio.StorageUsageEstimate
 import com.example.audio.VisualizerMode
 import com.example.data.RecorderSettings
 import com.example.data.RecordingSchedule
+import com.example.data.ScheduleMode
 import com.example.ui.UpdateUiState
 import com.example.ui.components.AcousticTriggerCard
 import com.example.ui.components.AudioVisualizerPanel
@@ -138,6 +142,7 @@ import com.example.ui.tour.TourTargetId
 import com.example.ui.tour.tourTarget
 import com.example.util.Formatters
 import kotlinx.coroutines.delay
+import java.util.Calendar
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -167,6 +172,7 @@ fun RecorderScreen(
     onGpsTagModeChanged: (GpsTagMode) -> Unit,
     onLowCutFilterChanged: (Int) -> Unit,
     onAcousticTriggerChanged: (AcousticTriggerConfig) -> Unit,
+    onWorkflowModeChanged: (CaptureWorkflowMode) -> Unit,
     onShowMessage: (String) -> Unit,
     onScheduleChanged: (RecordingSchedule) -> Unit,
     onBatteryProtectionChanged: (Boolean) -> Unit,
@@ -414,6 +420,8 @@ fun RecorderScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             val isIdle = recordingState.status == RecordingStatus.IDLE
+            val activeWorkflowMode = if (isIdle) settings.workflowMode else recordingState.workflowMode
+            val isHandheld = activeWorkflowMode == CaptureWorkflowMode.HANDHELD
             val activeQuality = if (isIdle) settings.quality else recordingState.quality
             val activeFormat = if (isIdle) settings.fileFormat else recordingState.fileFormat
             val activeVisualizerMode = if (isIdle) settings.visualizerMode else recordingState.visualizerMode
@@ -421,6 +429,7 @@ fun RecorderScreen(
             val activeLowCutHz = if (isIdle) settings.lowCutFilterHz else recordingState.lowCutFilterHz
             val activeMicKey = if (isIdle) settings.selectedMicKey else recordingState.selectedMicKey
             val activeInputSource = if (isIdle) settings.audioInputSource else recordingState.audioInputSource
+            val activeSchedule = if (isIdle) settings.schedule else recordingState.schedule
             val activeTriggerConfig = (if (isIdle) settings.acousticTrigger else recordingState.triggerConfig)
                 .normalizedForSampleRate(activeQuality.sampleRateHz)
 
@@ -429,6 +438,13 @@ fun RecorderScreen(
                 recordingState = recordingState,
                 batteryUsageEstimate = batteryUsageEstimate,
                 onOpenAuthorNote = onOpenAuthorNote
+            )
+
+            // Prominent Handheld vs Field / Schedule (ARU) Quick Switcher
+            WorkflowModeSwitchBar(
+                selectedMode = activeWorkflowMode,
+                isRecordingActive = !isIdle,
+                onModeSelected = onWorkflowModeChanged
             )
 
             val pendingUpdate = updateUiState.availableUpdate
@@ -488,6 +504,7 @@ fun RecorderScreen(
             FormatAndGpsSelectorBar(
                 selectedFormat = activeFormat,
                 selectedGpsMode = activeGpsMode,
+                isHandheldMode = isHandheld,
                 isRecordingActive = !isIdle,
                 onFormatSelected = onFileFormatChanged,
                 onGpsModeSelected = ::handleGpsModeSelected,
@@ -513,6 +530,7 @@ fun RecorderScreen(
             // Hero Telemetry + Live Waveform / Spectrogram + Compact Disk Usage beneath
             TelemetryCard(
                 recordingState = recordingState,
+                workflowMode = activeWorkflowMode,
                 fileFormat = activeFormat,
                 sampleRateHz = activeQuality.sampleRateHz,
                 visualizerMode = activeVisualizerMode,
@@ -523,6 +541,15 @@ fun RecorderScreen(
                 onVisualizerModeChanged = onVisualizerModeChanged,
                 modifier = Modifier.tourTarget(TourTargetId.STUDIO_DISPLAY)
             )
+
+            AnimatedVisibility(visible = !isHandheld) {
+                RecordingScheduleMarqueeBanner(
+                    schedule = activeSchedule,
+                    status = recordingState.status,
+                    nextCycleCountdownMs = recordingState.nextCycleCountdownMs,
+                    pauseAnimation = recordingState.batterySaverUiDimmed
+                )
+            }
 
             var showBatteryGuardDialog by remember { mutableStateOf(false) }
             var showLowCutDialog by remember { mutableStateOf(false) }
@@ -601,7 +628,7 @@ fun RecorderScreen(
 
             var showContinuousTurnedOnDialog by remember { mutableStateOf(false) }
 
-            // Acoustic Trigger & Pre-Recording Buffer controls
+            // Trigger & Pre-Recording Buffer controls
             AcousticTriggerCard(
                 config = activeTriggerConfig,
                 sampleRateHz = activeQuality.sampleRateHz,
@@ -612,9 +639,9 @@ fun RecorderScreen(
                 targetRecordingDurationSeconds = recordingState.targetRecordingDurationSeconds,
                 lowCutFilterHz = activeLowCutHz,
                 onConfigChanged = { newConfig ->
-                    val justTurnedOn = !activeTriggerConfig.enabled && newConfig.enabled
+                    val justTurnedOn = !activeTriggerConfig.isArmedBufferMode && newConfig.isArmedBufferMode
                     onAcousticTriggerChanged(newConfig)
-                    if (justTurnedOn) {
+                    if (justTurnedOn && !isHandheld && !recordingState.continuousNoGap) {
                         showContinuousTurnedOnDialog = true
                     }
                 },
@@ -634,7 +661,7 @@ fun RecorderScreen(
                     title = { Text("Continuous Mode Turned On") },
                     text = {
                         Text(
-                            text = "Recording Interval has been turned off automatically and Continuous (No Interval Wait) is now ON so Acoustic Trigger & Pre-Recording can listen continuously and capture events without waiting intervals.",
+                            text = "Recording Interval has been turned off automatically and Continuous (No Interval Wait) is now ON so Trigger & Pre-Recording can stay armed continuously without waiting intervals.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -660,23 +687,27 @@ fun RecorderScreen(
                 modifier = Modifier.tourTarget(TourTargetId.STUDIO_DURATION)
             )
 
-            // Setting 2: Recording Interval (5m to 24h)
-            IntervalSettingsCard(
-                intervalSeconds = recordingState.targetIntervalSeconds,
-                continuousNoGap = recordingState.continuousNoGap || activeTriggerConfig.enabled,
-                recordingDurationSeconds = recordingState.targetRecordingDurationSeconds,
-                onIntervalSelected = onIntervalChanged,
-                onContinuousNoGapChanged = onContinuousNoGapChanged,
-                isTriggerActive = activeTriggerConfig.enabled,
-                modifier = Modifier.tourTarget(TourTargetId.STUDIO_INTERVAL)
-            )
+            // Setting 2 & 3 (Field / Schedule (ARU) mode only): Interval & Schedule cards
+            AnimatedVisibility(visible = !isHandheld) {
+                Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    IntervalSettingsCard(
+                        intervalSeconds = recordingState.targetIntervalSeconds,
+                        continuousNoGap = recordingState.continuousNoGap || activeTriggerConfig.isArmedBufferMode,
+                        recordingDurationSeconds = recordingState.targetRecordingDurationSeconds,
+                        onIntervalSelected = onIntervalChanged,
+                        onContinuousNoGapChanged = onContinuousNoGapChanged,
+                        isTriggerActive = activeTriggerConfig.isArmedBufferMode,
+                        modifier = Modifier.tourTarget(TourTargetId.STUDIO_INTERVAL)
+                    )
 
-            // Setting 3: Recording Schedule (Always, Day Only, Sunrise & Sunset, Specific Time)
-            ScheduleSettingsCard(
-                schedule = recordingState.schedule,
-                onScheduleChanged = onScheduleChanged,
-                modifier = Modifier.tourTarget(TourTargetId.STUDIO_SCHEDULE)
-            )
+                    ScheduleSettingsCard(
+                        schedule = activeSchedule,
+                        onScheduleChanged = onScheduleChanged,
+                        onStartScheduledNow = { triggerStartFlow() },
+                        modifier = Modifier.tourTarget(TourTargetId.STUDIO_SCHEDULE)
+                    )
+                }
+            }
 
             // Verified Sampling Rate Options + Expandable Mic Input Selector
             SampleRateSelectorCard(
@@ -771,6 +802,107 @@ fun RecorderScreen(
 }
 
 @Composable
+private fun WorkflowModeSwitchBar(
+    selectedMode: CaptureWorkflowMode,
+    isRecordingActive: Boolean,
+    onModeSelected: (CaptureWorkflowMode) -> Unit
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier
+                .fillMaxWidth()
+                .alpha(if (isRecordingActive) 0.72f else 1f)
+                .testTag("workflow_mode_switch_bar")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CaptureWorkflowMode.entries.forEach { mode ->
+                    val selected = mode == selectedMode
+                    val pillWeight = if (mode == CaptureWorkflowMode.HANDHELD) 0.86f else 1.34f
+                    val tag = if (mode == CaptureWorkflowMode.HANDHELD) {
+                        "workflow_mode_handheld"
+                    } else {
+                        "workflow_mode_field_aru"
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (selected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        modifier = Modifier
+                            .weight(pillWeight)
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onModeSelected(mode) }
+                            .testTag(tag)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (mode == CaptureWorkflowMode.HANDHELD) {
+                                    Icons.Rounded.Mic
+                                } else {
+                                    Icons.Rounded.Sensors
+                                },
+                                contentDescription = null,
+                                tint = if (selected) {
+                                    MaterialTheme.colorScheme.onPrimary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = mode.label,
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                ),
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.onPrimary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Text(
+            text = if (selectedMode == CaptureWorkflowMode.HANDHELD) {
+                "Handheld mode • Continuous capture without schedule or wait intervals"
+            } else {
+                "Automatic Recording Unit (ARU) • Interval & schedule controls active"
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 4.dp)
+        )
+    }
+}
+
+@Composable
 private fun StudioBrandHeader(
     recordingState: RecordingState,
     batteryUsageEstimate: BatteryUsageEstimate,
@@ -778,7 +910,8 @@ private fun StudioBrandHeader(
 ) {
     val shouldAnimateDot = !recordingState.batterySaverUiDimmed &&
         (recordingState.status == RecordingStatus.RECORDING ||
-            recordingState.status == RecordingStatus.ARMED_TRIGGER)
+            recordingState.status == RecordingStatus.ARMED_TRIGGER ||
+            recordingState.status == RecordingStatus.ARMED_PRE_RECORD)
     val pulseAlpha = if (shouldAnimateDot) {
         val infiniteTransition = rememberInfiniteTransition(label = "rec_pulse")
         infiniteTransition.animateFloat(
@@ -848,6 +981,7 @@ private fun StudioBrandHeader(
 
         // Live Session Status Pill
         val statusColor = when (recordingState.status) {
+            RecordingStatus.ARMED_PRE_RECORD,
             RecordingStatus.ARMED_TRIGGER -> MaterialTheme.colorScheme.tertiary
             RecordingStatus.RECORDING -> MaterialTheme.colorScheme.primary
             RecordingStatus.PAUSED -> MaterialTheme.colorScheme.secondary
@@ -857,6 +991,7 @@ private fun StudioBrandHeader(
             RecordingStatus.IDLE -> MaterialTheme.colorScheme.onSurfaceVariant
         }
         val statusBg = when (recordingState.status) {
+            RecordingStatus.ARMED_PRE_RECORD,
             RecordingStatus.ARMED_TRIGGER -> MaterialTheme.colorScheme.tertiaryContainer
             RecordingStatus.RECORDING -> MaterialTheme.colorScheme.primaryContainer
             RecordingStatus.PAUSED -> MaterialTheme.colorScheme.secondaryContainer
@@ -866,6 +1001,7 @@ private fun StudioBrandHeader(
             RecordingStatus.IDLE -> MaterialTheme.colorScheme.surfaceContainerHigh
         }
         val statusText = when (recordingState.status) {
+            RecordingStatus.ARMED_PRE_RECORD -> "ARMED • PRE-REC"
             RecordingStatus.ARMED_TRIGGER -> "ARMED • TRIGGER"
             RecordingStatus.RECORDING -> "REC • #${recordingState.segmentNumber}"
             RecordingStatus.PAUSED -> "PAUSED • #${recordingState.segmentNumber}"
@@ -891,7 +1027,8 @@ private fun StudioBrandHeader(
                         .clip(CircleShape)
                         .background(
                             if (recordingState.status == RecordingStatus.RECORDING ||
-                                recordingState.status == RecordingStatus.ARMED_TRIGGER
+                                recordingState.status == RecordingStatus.ARMED_TRIGGER ||
+                                recordingState.status == RecordingStatus.ARMED_PRE_RECORD
                             ) {
                                 statusColor.copy(alpha = pulseAlpha)
                             } else {
@@ -919,6 +1056,7 @@ private fun StudioBrandHeader(
 private fun FormatAndGpsSelectorBar(
     selectedFormat: RecordingFileFormat,
     selectedGpsMode: GpsTagMode,
+    isHandheldMode: Boolean,
     isRecordingActive: Boolean,
     onFormatSelected: (RecordingFileFormat) -> Unit,
     onGpsModeSelected: (GpsTagMode) -> Unit,
@@ -1068,18 +1206,44 @@ private fun FormatAndGpsSelectorBar(
                     }
                     DropdownMenuItem(
                         text = {
-                            Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                                Text(
-                                    text = option.label,
-                                    style = MaterialTheme.typography.labelLarge.copy(
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                                    ),
-                                    color = if (isSelected) {
-                                        MaterialTheme.colorScheme.tertiary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = option.label,
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                        ),
+                                        color = if (isSelected) {
+                                            MaterialTheme.colorScheme.tertiary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        }
+                                    )
+                                    if (option == GpsTagMode.EACH_FILE && isHandheldMode) {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = MaterialTheme.colorScheme.primaryContainer,
+                                            border = BorderStroke(
+                                                1.dp,
+                                                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                                            ),
+                                            modifier = Modifier.testTag("gps_each_file_recommended_badge")
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.gps_handheld_recommended_badge),
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontWeight = FontWeight.SemiBold
+                                                ),
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                maxLines = 1,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
                                     }
-                                )
+                                }
                                 Text(
                                     text = option.description,
                                     style = MaterialTheme.typography.bodySmall,
@@ -1177,6 +1341,7 @@ private fun MicrophonePermissionCard(
 @Composable
 private fun TelemetryCard(
     recordingState: RecordingState,
+    workflowMode: CaptureWorkflowMode,
     fileFormat: RecordingFileFormat,
     sampleRateHz: Int,
     visualizerMode: VisualizerMode,
@@ -1187,8 +1352,11 @@ private fun TelemetryCard(
     onVisualizerModeChanged: (VisualizerMode) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isHandheld = workflowMode == CaptureWorkflowMode.HANDHELD
     val isActive = recordingState.status != RecordingStatus.IDLE
+    val isArmedPreRec = recordingState.status == RecordingStatus.ARMED_PRE_RECORD
     val isArmedTrigger = recordingState.status == RecordingStatus.ARMED_TRIGGER
+    val isArmedBuffer = isArmedPreRec || isArmedTrigger
     val isTriggeredRecording = recordingState.status == RecordingStatus.RECORDING && triggerConfig.enabled
     val isLowBatteryPaused = recordingState.status == RecordingStatus.PAUSED_LOW_BATTERY
     val isIntervalWaiting = recordingState.status == RecordingStatus.WAITING_INTERVAL
@@ -1196,8 +1364,10 @@ private fun TelemetryCard(
     val isWaiting = isIntervalWaiting || isScheduleWaiting
     val recDurationTargetMs = recordingState.targetRecordingDurationSeconds.toLong() * 1000L
     val elapsedText = when {
+        isScheduleWaiting && recordingState.nextCycleCountdownMs >= 24 * 3600_000L ->
+            RecordingSchedule.formatCountdownCompact(recordingState.nextCycleCountdownMs)
         isWaiting -> Formatters.formatDurationHms(recordingState.nextCycleCountdownMs)
-        isArmedTrigger -> Formatters.formatDurationHms(recordingState.triggerPreRecordBufferedMs)
+        isArmedBuffer -> Formatters.formatDurationHms(recordingState.triggerPreRecordBufferedMs)
         else -> Formatters.formatDurationHms(recordingState.currentSegmentElapsedMs)
     }
     val targetText = Formatters.formatDurationHms(recDurationTargetMs)
@@ -1236,13 +1406,14 @@ private fun TelemetryCard(
                             isLowBatteryPaused ->
                                 "LOW BATT (${batteryUsageEstimate.levelPercent}%)"
                             isScheduleWaiting -> "SCHEDULE • $elapsedText"
+                            isArmedPreRec -> "ARMED • PRE-REC ${triggerConfig.preRecordSeconds}s"
                             isArmedTrigger -> "ARMED • ${triggerConfig.bandSummaryLabel(sampleRateHz)}"
                             isIntervalWaiting -> "NEXT IN $elapsedText"
                             isActive -> "${recordingState.currentFileName ?: "SEG #${recordingState.segmentNumber}"}"
                             else -> "STANDBY • ${fileFormat.label}"
                         },
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (isArmedTrigger) {
+                        color = if (isArmedBuffer) {
                             MaterialTheme.colorScheme.tertiary
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant
@@ -1253,7 +1424,7 @@ private fun TelemetryCard(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = if (isArmedTrigger) {
+                        text = if (isArmedBuffer) {
                             String.format(
                                 Locale.US,
                                 "PRE %.1f/%ds",
@@ -1265,7 +1436,7 @@ private fun TelemetryCard(
                         },
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                         color = when {
-                            isArmedTrigger -> MaterialTheme.colorScheme.tertiary
+                            isArmedBuffer -> MaterialTheme.colorScheme.tertiary
                             isActive -> MaterialTheme.colorScheme.primary
                             else -> MaterialTheme.colorScheme.onSurface
                         },
@@ -1285,6 +1456,7 @@ private fun TelemetryCard(
                                 isLowBatteryPaused ->
                                     "BATTERY GUARD (${batteryUsageEstimate.levelPercent}% < ${recordingState.minBatteryThresholdPercent}%)"
                                 isScheduleWaiting -> "SCHEDULE WINDOW IN"
+                                isArmedPreRec -> "ARMED • PRE-RECORD BUFFER"
                                 isArmedTrigger -> "ARMED • PRE-REC BUFFER"
                                 isIntervalWaiting -> "NEXT RECORDING IN"
                                 isActive -> recordingState.currentFileName ?: "SEGMENT #${recordingState.segmentNumber}"
@@ -1293,7 +1465,7 @@ private fun TelemetryCard(
                             style = MaterialTheme.typography.labelSmall,
                             color = when {
                                 isLowBatteryPaused -> MaterialTheme.colorScheme.primary
-                                isArmedTrigger -> MaterialTheme.colorScheme.tertiary
+                                isArmedBuffer -> MaterialTheme.colorScheme.tertiary
                                 else -> MaterialTheme.colorScheme.onSurfaceVariant
                             },
                             maxLines = 1,
@@ -1310,13 +1482,13 @@ private fun TelemetryCard(
 
                     Column(horizontalAlignment = Alignment.End) {
                         Text(
-                            text = if (isArmedTrigger) {
-                                "THRESH ≥ ${triggerConfig.amplitudeThresholdDb.roundToInt()} dB"
-                            } else {
-                                "FILE $targetText"
+                            text = when {
+                                isArmedPreRec -> "${triggerConfig.preRecordSeconds}s RING BUFFER"
+                                isArmedTrigger -> "THRESH ≥ ${triggerConfig.amplitudeThresholdDb.roundToInt()} dB"
+                                else -> "FILE $targetText"
                             },
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (isArmedTrigger) {
+                            color = if (isArmedBuffer) {
                                 MaterialTheme.colorScheme.tertiary
                             } else {
                                 MaterialTheme.colorScheme.secondary
@@ -1324,13 +1496,32 @@ private fun TelemetryCard(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         val intShort = Formatters.formatDurationShort(recordingState.targetIntervalSeconds)
-                        val nextScheduleLabel = recordingState.nextScheduleWindowStartMinute?.let {
-                            RecordingSchedule.formatTimeOfDay(it)
-                        } ?: recordingState.schedule.summaryLabel()
+                        val nextScheduleLabel = if (isScheduleWaiting) {
+                            val secBucket = recordingState.nextCycleCountdownMs / 1000L
+                            val scheduleCal = remember(recordingState.schedule, secBucket) {
+                                Calendar.getInstance()
+                            }
+                            val nextEffectiveEpochMs =
+                                recordingState.schedule.nextEffectiveStartEpochMs(scheduleCal)
+                            val useDateLabel = nextEffectiveEpochMs != null &&
+                                (recordingState.schedule.hasFutureStart() ||
+                                    recordingState.nextCycleCountdownMs >= 24 * 3600_000L)
+                            if (useDateLabel && nextEffectiveEpochMs != null) {
+                                "Starts ${RecordingSchedule.formatScheduledDateTimeShort(nextEffectiveEpochMs)}"
+                            } else {
+                                val timeStr = recordingState.nextScheduleWindowStartMinute?.let {
+                                    RecordingSchedule.formatTimeOfDay(it)
+                                } ?: recordingState.schedule.summaryLabel()
+                                "Starts at $timeStr"
+                            }
+                        } else {
+                            ""
+                        }
                         Text(
                             text = when {
                                 isLowBatteryPaused -> "Charge or lower limit"
-                                isScheduleWaiting -> "Starts at $nextScheduleLabel"
+                                isScheduleWaiting -> nextScheduleLabel
+                                isArmedPreRec -> "Tap Capture below to save tail"
                                 isArmedTrigger -> if (triggerConfig.preRecordSeconds > 0) {
                                     "Pre-rec ${triggerConfig.preRecordSeconds}s • ${triggerConfig.bandSummaryLabel(sampleRateHz)}"
                                 } else {
@@ -1340,8 +1531,11 @@ private fun TelemetryCard(
                                     "Stop ${Formatters.formatDurationHms(recordingState.triggerAutoStopRemainingMs)} quiet"
                                 isIntervalWaiting -> "Waiting $intShort interval"
                                 isActive -> "Split in $remainingText"
+                                triggerConfig.preRecordOnly ->
+                                    "Pre-Rec ${triggerConfig.preRecordSeconds}s • Manual capture"
                                 triggerConfig.enabled ->
                                     "Trigger ≥${triggerConfig.amplitudeThresholdDb.roundToInt()}dB"
+                                isHandheld -> "Handheld • Continuous"
                                 recordingState.continuousNoGap -> "Continuous loop"
                                 else -> "Then wait $intShort"
                             },
@@ -1362,7 +1556,7 @@ private fun TelemetryCard(
                     progress = {
                         when {
                             isLowBatteryPaused || isScheduleWaiting -> 0f
-                            isArmedTrigger -> preRecProgress
+                            isArmedBuffer -> preRecProgress
                             isIntervalWaiting -> recordingState.intervalWaitProgress
                             isActive -> recordingState.segmentProgress
                             else -> 0f
@@ -1374,7 +1568,7 @@ private fun TelemetryCard(
                         .clip(RoundedCornerShape(3.dp)),
                     color = when {
                         isLowBatteryPaused -> MaterialTheme.colorScheme.primary
-                        isWaiting || isArmedTrigger -> MaterialTheme.colorScheme.tertiary
+                        isWaiting || isArmedBuffer -> MaterialTheme.colorScheme.tertiary
                         else -> MaterialTheme.colorScheme.secondary
                     },
                     trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
@@ -1409,16 +1603,21 @@ private fun TelemetryCard(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    val intervalLabel = if (recordingState.continuousNoGap) "MODE" else "INTERVAL"
-                    val intervalValue = if (recordingState.continuousNoGap) {
-                        "No Wait"
-                    } else {
-                        Formatters.formatDurationShort(recordingState.targetIntervalSeconds)
+                    val modeOrIntervalLabel = when {
+                        isHandheld -> "WORKFLOW"
+                        recordingState.continuousNoGap || triggerConfig.isArmedBufferMode -> "MODE"
+                        else -> "INTERVAL"
+                    }
+                    val modeOrIntervalValue = when {
+                        isHandheld && triggerConfig.preRecordOnly -> "Pre-Rec ${triggerConfig.preRecordSeconds}s"
+                        isHandheld -> "Handheld"
+                        recordingState.continuousNoGap || triggerConfig.isArmedBufferMode -> "No Wait"
+                        else -> Formatters.formatDurationShort(recordingState.targetIntervalSeconds)
                     }
 
                     TelemetryChip(
-                        label = intervalLabel,
-                        value = intervalValue
+                        label = modeOrIntervalLabel,
+                        value = modeOrIntervalValue
                     )
                     TelemetryChip(
                         label = "SAVED",
@@ -1526,7 +1725,9 @@ private fun TransportDeck(
     onTriggerNextNow: () -> Unit
 ) {
     val isActive = recordingState.status != RecordingStatus.IDLE
+    val isArmedPreRec = recordingState.status == RecordingStatus.ARMED_PRE_RECORD
     val isArmedTrigger = recordingState.status == RecordingStatus.ARMED_TRIGGER
+    val isArmedBuffer = isArmedPreRec || isArmedTrigger
     val isPaused = recordingState.status == RecordingStatus.PAUSED
     val isLowBatteryPaused = recordingState.status == RecordingStatus.PAUSED_LOW_BATTERY
     val isIntervalWaiting = recordingState.status == RecordingStatus.WAITING_INTERVAL
@@ -1597,7 +1798,7 @@ private fun TransportDeck(
                         useCenter = false,
                         style = stroke
                     )
-                    if (isArmedTrigger) {
+                    if (isArmedBuffer) {
                         val preFrac = if (recordingState.triggerConfig.preRecordSeconds > 0) {
                             (recordingState.triggerPreRecordBufferedMs.toFloat() /
                                 (recordingState.triggerConfig.preRecordSeconds.toFloat() * 1000f))
@@ -1673,7 +1874,7 @@ private fun TransportDeck(
             }
         }
 
-        // Active session secondary controls (Pause/Resume & Split/Now) placed cleanly underneath
+        // Active session secondary controls (Pause/Resume & Capture / Record Now / Split) placed cleanly underneath
         // so the Record/Stop button remains centered at all times.
         AnimatedVisibility(visible = isActive && !isLowBatteryPaused) {
             Row(
@@ -1710,15 +1911,23 @@ private fun TransportDeck(
                     )
                 }
 
-                val canForceRecordNow = isIntervalWaiting || isArmedTrigger
+                val canForceRecordNow = isIntervalWaiting || isArmedBuffer
                 if (!isScheduleWaiting) {
                     FilledTonalButton(
                         onClick = if (canForceRecordNow) onTriggerNextNow else onSplitNow,
                         shape = CircleShape,
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                         colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                            containerColor = if (isArmedPreRec) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            },
+                            contentColor = if (isArmedPreRec) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            }
                         ),
                         modifier = Modifier
                             .height(48.dp)
@@ -1731,21 +1940,102 @@ private fun TransportDeck(
                             } else {
                                 Icons.AutoMirrored.Rounded.CallSplit
                             },
-                            contentDescription = if (canForceRecordNow) {
-                                "Start recording immediately"
-                            } else {
-                                stringResource(R.string.action_split)
+                            contentDescription = when {
+                                isArmedPreRec -> "Capture pre-recorded audio and start recording"
+                                canForceRecordNow -> "Start recording immediately"
+                                else -> stringResource(R.string.action_split)
                             },
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = if (canForceRecordNow) "Record Now" else "Split Segment",
+                            text = when {
+                                isArmedPreRec -> "Capture (+${recordingState.triggerConfig.preRecordSeconds}s)"
+                                canForceRecordNow -> "Record Now"
+                                else -> "Split Segment"
+                            },
                             style = MaterialTheme.typography.labelLarge,
                             maxLines = 1
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecordingScheduleMarqueeBanner(
+    schedule: RecordingSchedule,
+    status: RecordingStatus,
+    nextCycleCountdownMs: Long,
+    pauseAnimation: Boolean
+) {
+    val isWaitingSchedule = status == RecordingStatus.WAITING_SCHEDULE
+    val countdownSec = nextCycleCountdownMs / 1000L
+    val nowMs = remember(schedule, status, countdownSec) { System.currentTimeMillis() }
+    val hasFutureStart = schedule.hasFutureStart(nowMs)
+    val shouldShow = isWaitingSchedule || hasFutureStart || schedule.mode != ScheduleMode.ALWAYS
+
+    AnimatedVisibility(visible = shouldShow) {
+        val nextEffectiveEpochMs = if (isWaitingSchedule || hasFutureStart) {
+            val cal = remember(nowMs, schedule) { Calendar.getInstance().apply { timeInMillis = nowMs } }
+            schedule.nextEffectiveStartEpochMs(cal) ?: schedule.scheduledStartEpochMs
+        } else {
+            schedule.scheduledStartEpochMs
+        }
+        val tickerText = when {
+            isWaitingSchedule && nextEffectiveEpochMs != null ->
+                "SCHEDULE STANDBY • Recording begins ${RecordingSchedule.formatScheduledDayAndTime(nextEffectiveEpochMs)} (in ${
+                    RecordingSchedule.formatCountdownCompact(nextCycleCountdownMs)
+                }) • Window: ${schedule.mode.label} (${schedule.summaryLabel()})   "
+            isWaitingSchedule ->
+                "SCHEDULE STANDBY • Waiting for ${schedule.mode.label} (${schedule.summaryLabel()})   "
+            hasFutureStart && nextEffectiveEpochMs != null ->
+                "SCHEDULED FOR LATER • Starts ${RecordingSchedule.formatScheduledDayAndTime(nextEffectiveEpochMs)} • Goes idle on Record until start time • ${schedule.mode.label} (${schedule.summaryLabel()})   "
+            else ->
+                "RECORDING SCHEDULE • ${schedule.mode.label}: ${schedule.summaryLabel()} • Automatic schedule active   "
+        }
+
+        val accentColor = if (isWaitingSchedule || hasFutureStart) {
+            MaterialTheme.colorScheme.secondary
+        } else {
+            MaterialTheme.colorScheme.tertiary
+        }
+
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.4f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("recording_schedule_marquee")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CalendarMonth,
+                    contentDescription = "Active recording schedule",
+                    tint = accentColor,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = tickerText,
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .weight(1f)
+                        .basicMarquee(
+                            iterations = if (pauseAnimation) 0 else Int.MAX_VALUE,
+                            velocity = 36.dp
+                        )
+                )
             }
         }
     }

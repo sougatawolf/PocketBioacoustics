@@ -1,5 +1,7 @@
 package com.example.ui.tour
 
+import com.example.audio.CaptureWorkflowMode
+
 enum class TourTier(val label: String) {
     BASIC("BASIC"),
     INTERMEDIATE("INTERMEDIATE"),
@@ -144,8 +146,8 @@ object UiTourCatalog {
             targetId = TourTargetId.STUDIO_TRIGGER,
             route = ROUTE_STUDIO,
             tier = TourTier.ADVANCED,
-            title = "Acoustic Trigger & Pre-Record",
-            description = "Listen passively and record only when calls exceed your dBFS threshold in a chosen frequency band, keeping pre-trigger audio."
+            title = "Trigger & Pre-Record",
+            description = "Choose Pre-Rec Only to buffer audio for one-tap capture, or Trigger to record automatically when calls exceed your dBFS threshold."
         ),
         UiTourStep(
             targetId = TourTargetId.ARCHIVE_FOLDER,
@@ -162,4 +164,15 @@ object UiTourCatalog {
             description = "Inspect any saved file, scrub playback, pinch or zoom into frequency/time slices, and share or export lossless copies."
         )
     )
+
+    fun stepsForWorkflow(mode: CaptureWorkflowMode): List<UiTourStep> {
+        return if (mode == CaptureWorkflowMode.HANDHELD) {
+            steps.filterNot {
+                it.targetId == TourTargetId.STUDIO_INTERVAL ||
+                    it.targetId == TourTargetId.STUDIO_SCHEDULE
+            }
+        } else {
+            steps
+        }
+    }
 }

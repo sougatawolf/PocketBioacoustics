@@ -23,6 +23,7 @@ import kotlin.math.sqrt
 
 enum class RecordingStatus {
     IDLE,
+    ARMED_PRE_RECORD,
     ARMED_TRIGGER,
     RECORDING,
     PAUSED,
@@ -33,6 +34,7 @@ enum class RecordingStatus {
 
 data class RecordingState(
     val status: RecordingStatus = RecordingStatus.IDLE,
+    val workflowMode: CaptureWorkflowMode = CaptureWorkflowMode.FIELD_ARU,
     val continuousNoGap: Boolean = false,
     val schedule: RecordingSchedule = RecordingSchedule(),
     val nextScheduleWindowStartMinute: Int? = null,
@@ -74,6 +76,18 @@ data class RecordingState(
     val continuousRecordingElapsedMs: Long = 0L,
     val errorMessage: String? = null
 ) {
+    val effectiveContinuousNoGap: Boolean
+        get() = workflowMode == CaptureWorkflowMode.HANDHELD ||
+            continuousNoGap ||
+            triggerConfig.isArmedBufferMode
+
+    val effectiveSchedule: RecordingSchedule
+        get() = if (workflowMode == CaptureWorkflowMode.HANDHELD) {
+            RecordingSchedule()
+        } else {
+            schedule
+        }
+
     val triggerAutoStopRemainingMs: Long
         get() = (triggerConfig.autoStopSilenceMinutes.toLong() * 60_000L - triggerSilenceElapsedMs)
             .coerceAtLeast(0L)
@@ -150,6 +164,9 @@ class RecordingEngine(
 
     @Volatile
     private var liveContinuousNoGap = false
+
+    @Volatile
+    private var liveWorkflowMode = CaptureWorkflowMode.FIELD_ARU
 
     @Volatile
     private var liveSchedule = RecordingSchedule()
@@ -259,7 +276,30 @@ class RecordingEngine(
         wakeCaptureWaiters()
     }
 
+    private fun effectiveSessionSchedule(): RecordingSchedule {
+        return if (liveWorkflowMode == CaptureWorkflowMode.HANDHELD) {
+            RecordingSchedule()
+        } else {
+            liveSchedule
+        }
+    }
+
+    private fun effectiveSessionContinuousNoGap(): Boolean {
+        return liveWorkflowMode == CaptureWorkflowMode.HANDHELD ||
+            liveContinuousNoGap ||
+            liveTriggerConfig.isArmedBufferMode
+    }
+
+    private fun armedStatusFor(cfg: AcousticTriggerConfig): RecordingStatus {
+        return if (cfg.enabled) {
+            RecordingStatus.ARMED_TRIGGER
+        } else {
+            RecordingStatus.ARMED_PRE_RECORD
+        }
+    }
+
     fun syncIdleSettings(settings: RecorderSettings) {
+        liveWorkflowMode = settings.workflowMode
         liveIntervalSeconds = settings.intervalSeconds
         liveRecordingDurationSeconds = settings.recordingDurationSeconds
         liveContinuousNoGap = settings.continuousNoGap
@@ -277,6 +317,7 @@ class RecordingEngine(
         hasLiveOverrides = true
         if (_state.value.status == RecordingStatus.IDLE) {
             _state.value = _state.value.copy(
+                workflowMode = settings.workflowMode,
                 continuousNoGap = settings.continuousNoGap,
                 schedule = settings.schedule,
                 batteryProtectionEnabled = settings.batteryProtectionEnabled,
@@ -295,6 +336,7 @@ class RecordingEngine(
             )
         } else {
             _state.value = _state.value.copy(
+                workflowMode = settings.workflowMode,
                 continuousNoGap = settings.continuousNoGap,
                 schedule = settings.schedule,
                 batteryProtectionEnabled = settings.batteryProtectionEnabled,
@@ -307,6 +349,13 @@ class RecordingEngine(
                 triggerConfig = liveTriggerConfig
             )
         }
+    }
+
+    fun updateWorkflowModeLive(mode: CaptureWorkflowMode) {
+        if (_state.value.status != RecordingStatus.IDLE) return
+        liveWorkflowMode = mode
+        hasLiveOverrides = true
+        _state.value = _state.value.copy(workflowMode = mode)
     }
 
     fun updateGpsTagModeLive(mode: GpsTagMode) {
@@ -326,7 +375,7 @@ class RecordingEngine(
         val normalized = config.normalizedForSampleRate(activeQuality.sampleRateHz)
         liveTriggerConfig = normalized
         hasLiveOverrides = true
-        if (normalized.enabled && !liveContinuousNoGap) {
+        if (normalized.isArmedBufferMode && !liveContinuousNoGap) {
             liveContinuousNoGap = true
         }
         _state.value = _state.value.copy(
@@ -370,7 +419,7 @@ class RecordingEngine(
     }
 
     fun updateContinuousNoGapLive(enabled: Boolean) {
-        if (!enabled && liveTriggerConfig.enabled) {
+        if (!enabled && liveTriggerConfig.isArmedBufferMode) {
             return
         }
         liveContinuousNoGap = enabled
@@ -404,6 +453,7 @@ class RecordingEngine(
         synchronized(stateLock) {
             if (captureRunning) return true
             if (!hasLiveOverrides) {
+                liveWorkflowMode = settings.workflowMode
                 liveIntervalSeconds = settings.intervalSeconds
                 liveRecordingDurationSeconds = settings.recordingDurationSeconds
                 liveContinuousNoGap = settings.continuousNoGap
@@ -441,15 +491,17 @@ class RecordingEngine(
             val sessionMicLabel = capabilityProber.resolveMicDisplayLabel(sessionMicKey)
             val sessionTriggerCfg = liveTriggerConfig.normalizedForSampleRate(sessionQuality.sampleRateHz)
             liveTriggerConfig = sessionTriggerCfg
-            if (sessionTriggerCfg.enabled) {
+            if (sessionTriggerCfg.isArmedBufferMode) {
                 liveContinuousNoGap = true
             }
-            val scheduleActiveNow = liveSchedule.isActiveAt(Calendar.getInstance())
+            val effectiveSchedule = effectiveSessionSchedule()
+            val scheduleActiveNow = effectiveSchedule.isActiveAt(Calendar.getInstance())
             synchronized(sessionGpsLock) {
                 sessionGpsCoordinate = null
                 pendingOneTimeTaggedFiles.clear()
             }
             recordingRepository.clearSessionStagingMappings()
+            RecordingVisualizationExtractor.clearDecodedCache()
             batteryMonitor.markSessionStart()
             paused = false
             manualSplitRequested = false
@@ -470,9 +522,10 @@ class RecordingEngine(
             _state.value = RecordingState(
                 status = when {
                     !scheduleActiveNow -> RecordingStatus.WAITING_SCHEDULE
-                    sessionTriggerCfg.enabled -> RecordingStatus.ARMED_TRIGGER
+                    sessionTriggerCfg.isArmedBufferMode -> armedStatusFor(sessionTriggerCfg)
                     else -> RecordingStatus.RECORDING
                 },
+                workflowMode = liveWorkflowMode,
                 continuousNoGap = liveContinuousNoGap,
                 schedule = liveSchedule,
                 batteryProtectionEnabled = liveBatteryProtectionEnabled,
@@ -480,12 +533,12 @@ class RecordingEngine(
                 nextScheduleWindowStartMinute = if (scheduleActiveNow) {
                     null
                 } else {
-                    liveSchedule.nextWindowStartMinute(Calendar.getInstance())
+                    effectiveSchedule.nextWindowStartMinute(Calendar.getInstance())
                 },
                 nextCycleCountdownMs = if (scheduleActiveNow) {
                     0L
                 } else {
-                    liveSchedule.millisUntilNextWindow(Calendar.getInstance())
+                    effectiveSchedule.millisUntilNextWindow(Calendar.getInstance())
                 },
                 segmentNumber = 1,
                 completedSegmentsInSession = 0,
@@ -495,7 +548,7 @@ class RecordingEngine(
                 fileFormat = sessionFormat,
                 visualizerMode = liveVisualizerMode,
                 gpsTagMode = sessionGpsMode,
-                isAcquiringGps = sessionGpsMode == GpsTagMode.ONE_TIME && !sessionTriggerCfg.enabled,
+                isAcquiringGps = sessionGpsMode == GpsTagMode.ONE_TIME && !sessionTriggerCfg.isArmedBufferMode,
                 lowCutFilterHz = liveLowCutFilterHz,
                 triggerConfig = sessionTriggerCfg,
                 selectedMicKey = sessionMicKey,
@@ -610,8 +663,8 @@ class RecordingEngine(
                 RecordingStatus.WAITING_SCHEDULE
             current.currentFileName == null && current.nextCycleCountdownMs > 0L ->
                 RecordingStatus.WAITING_INTERVAL
-            current.currentFileName == null && liveTriggerConfig.enabled ->
-                RecordingStatus.ARMED_TRIGGER
+            current.currentFileName == null && liveTriggerConfig.isArmedBufferMode ->
+                armedStatusFor(liveTriggerConfig)
             else -> RecordingStatus.RECORDING
         }
         _state.value = current.copy(status = currentStatus)
@@ -868,6 +921,7 @@ class RecordingEngine(
             val buffer = ByteArray(readBufferSize)
             val waveform = FloatArray(RecordingState.WAVEFORM_BAR_COUNT)
             val spectrogramHistory = ArrayDeque<List<Float>>(SpectrogramAnalyzer.SPECTROGRAM_COLUMN_COUNT)
+            val fftScratch = SpectrogramScratch()
             val lowCutFilter = LowCutFilter()
             var peakFreqHz = 0
             var peakDb = RecordingState.MIN_DB
@@ -956,7 +1010,7 @@ class RecordingEngine(
                     quality.bytesPerSecond.coerceAtLeast(1L)
                 return BatterySaverPolicy.evaluate(
                     isSessionActive = captureRunning,
-                    isScreenOn = screenStateObserver.isScreenOnNow(),
+                    isScreenOn = screenStateObserver.isScreenOnFast(),
                     continuousRecordingElapsedMs = continuousMs,
                     isTemporarilyAwake = nowElapsed < wakeUntilElapsedMs,
                     isPaused = paused
@@ -986,6 +1040,7 @@ class RecordingEngine(
                         return
                     }
                     stopHardwareIfRecording()
+                    batteryMonitor.updateDrainBucket(BatteryDrainBucket.STANDBY_WAIT)
                     waveform.fill(0f)
                     val continuousMs = (continuousActivePcmBytes * 1000L) /
                         quality.bytesPerSecond.coerceAtLeast(1L)
@@ -1035,12 +1090,13 @@ class RecordingEngine(
                         if (!captureRunning) return
                     }
                     val cal = Calendar.getInstance()
-                    val schedule = liveSchedule
+                    val schedule = effectiveSessionSchedule()
                     val activeNow = schedule.isActiveAt(cal)
                     if (activeNow && !paused) {
                         return
                     }
                     stopHardwareIfRecording()
+                    batteryMonitor.updateDrainBucket(BatteryDrainBucket.STANDBY_WAIT)
                     waveform.fill(0f)
                     val waitMs = if (activeNow) 0L else schedule.millisUntilNextWindow(cal)
                     val nextStartMin = if (activeNow) null else schedule.nextWindowStartMinute(cal)
@@ -1089,10 +1145,17 @@ class RecordingEngine(
             if (!captureRunning) return
 
             var currentFile: File? = null
-            var ringBufferPreSec = liveTriggerConfig.preRecordSeconds.coerceIn(
-                0,
-                AcousticTriggerConfig.MAX_PRE_RECORD_SECONDS
-            )
+            var ringBufferPreSec = if (liveTriggerConfig.preRecordOnly) {
+                liveTriggerConfig.preRecordSeconds.coerceIn(
+                    AcousticTriggerConfig.MIN_PRE_RECORD_ONLY_SECONDS,
+                    AcousticTriggerConfig.MAX_PRE_RECORD_SECONDS
+                )
+            } else {
+                liveTriggerConfig.preRecordSeconds.coerceIn(
+                    0,
+                    AcousticTriggerConfig.MAX_PRE_RECORD_SECONDS
+                )
+            }
             var ringBuffer = PcmRingBuffer(
                 capacityBytes = (ringBufferPreSec.toLong() * quality.bytesPerSecond).toInt(),
                 frameAlignmentBytes = frameAlign
@@ -1109,7 +1172,7 @@ class RecordingEngine(
             fun writePcmWithSegmentPolicy(
                 pcmBytes: ByteArray,
                 byteCount: Int,
-                triggerModeActive: Boolean
+                armedModeActive: Boolean
             ): Boolean {
                 val clampedDurationSec = liveRecordingDurationSeconds.coerceIn(
                     RecorderSettings.MIN_RECORDING_DURATION_SECONDS,
@@ -1132,10 +1195,11 @@ class RecordingEngine(
                         finalizeCurrentWriter()
                         currentFile = null
 
-                        // In Trigger Mode, long active events roll over seamlessly without waiting an interval
-                        val shouldWaitInterval = !triggerModeActive && !triggeredManualSplit && !liveContinuousNoGap
+                        // In Trigger/Pre-Rec Only modes or Handheld mode, roll over cleanly without interval wait
+                        val shouldWaitInterval = !armedModeActive && !triggeredManualSplit && !effectiveSessionContinuousNoGap()
                         if (shouldWaitInterval) {
                             stopHardwareIfRecording()
+                            batteryMonitor.updateDrainBucket(BatteryDrainBucket.STANDBY_WAIT)
                             waveform.fill(0f)
                             triggerNextNowRequested = false
                             continuousActivePcmBytes = 0L
@@ -1144,7 +1208,7 @@ class RecordingEngine(
                             var lastTickMs = SystemClock.elapsedRealtime()
                             var lastWaitUiEmitMs = 0L
 
-                            while (captureRunning && !triggerNextNowRequested && !liveContinuousNoGap) {
+                            while (captureRunning && !triggerNextNowRequested && !effectiveSessionContinuousNoGap()) {
                                 val waitSaverEval = evaluateSaverNow()
                                 if (checkLowBattery(waitSaverEval.batteryRefreshIntervalMs)) {
                                     waitWhileLowBattery()
@@ -1216,7 +1280,7 @@ class RecordingEngine(
                             if (!captureRunning) break
                         }
 
-                        if (!liveSchedule.isActiveAt(Calendar.getInstance())) {
+                        if (!effectiveSessionSchedule().isActiveAt(Calendar.getInstance())) {
                             stopHardwareIfRecording()
                             ringBuffer.clear()
                             silenceElapsedMs = 0L
@@ -1258,13 +1322,13 @@ class RecordingEngine(
                 return true
             }
 
-            if (!liveTriggerConfig.enabled) {
+            if (!liveTriggerConfig.isArmedBufferMode) {
                 openNextWriter()
             }
 
             _state.value = _state.value.copy(
-                status = if (liveTriggerConfig.enabled) {
-                    RecordingStatus.ARMED_TRIGGER
+                status = if (liveTriggerConfig.isArmedBufferMode) {
+                    armedStatusFor(liveTriggerConfig)
                 } else {
                     RecordingStatus.RECORDING
                 },
@@ -1284,6 +1348,7 @@ class RecordingEngine(
             )
 
             startHardwareRecordingOrThrow()
+            batteryMonitor.updateDrainBucket(BatteryDrainBucket.ACTIVE_RECORDING)
 
             while (captureRunning) {
                 val loopSaverEval = evaluateSaverNow()
@@ -1301,14 +1366,14 @@ class RecordingEngine(
                     if (savedSomething) {
                         segmentNumber++
                     }
-                    if (!liveTriggerConfig.enabled) {
+                    if (!liveTriggerConfig.isArmedBufferMode) {
                         openNextWriter()
                     }
                     startHardwareRecordingOrThrow()
                     val resumedEval = evaluateSaverNow()
                     _state.value = _state.value.copy(
-                        status = if (liveTriggerConfig.enabled) {
-                            RecordingStatus.ARMED_TRIGGER
+                        status = if (liveTriggerConfig.isArmedBufferMode) {
+                            armedStatusFor(liveTriggerConfig)
                         } else {
                             RecordingStatus.RECORDING
                         },
@@ -1335,13 +1400,14 @@ class RecordingEngine(
 
                 if (paused) {
                     stopHardwareIfRecording()
+                    batteryMonitor.updateDrainBucket(BatteryDrainBucket.STANDBY_WAIT)
                     sleepInterruptibly(
                         if (loopSaverEval.isActive) 300L else 60L
                     )
                     continue
                 }
 
-                if (!liveSchedule.isActiveAt(Calendar.getInstance())) {
+                if (!effectiveSessionSchedule().isActiveAt(Calendar.getInstance())) {
                     stopHardwareIfRecording()
                     val savedSomething = finalizeCurrentWriter()
                     currentFile = null
@@ -1353,14 +1419,14 @@ class RecordingEngine(
                     if (savedSomething) {
                         segmentNumber++
                     }
-                    if (!liveTriggerConfig.enabled) {
+                    if (!liveTriggerConfig.isArmedBufferMode) {
                         openNextWriter()
                     }
                     startHardwareRecordingOrThrow()
                     val resumedEval = evaluateSaverNow()
                     _state.value = _state.value.copy(
-                        status = if (liveTriggerConfig.enabled) {
-                            RecordingStatus.ARMED_TRIGGER
+                        status = if (liveTriggerConfig.isArmedBufferMode) {
+                            armedStatusFor(liveTriggerConfig)
                         } else {
                             RecordingStatus.RECORDING
                         },
@@ -1386,8 +1452,11 @@ class RecordingEngine(
                 }
 
                 val activeRecorder = if (!isHardwareRecording || audioRecord == null) {
-                    startHardwareRecordingOrThrow()
+                    val started = startHardwareRecordingOrThrow()
+                    batteryMonitor.updateDrainBucket(BatteryDrainBucket.ACTIVE_RECORDING)
+                    started
                 } else {
+                    batteryMonitor.updateDrainBucket(BatteryDrainBucket.ACTIVE_RECORDING)
                     audioRecord!!
                 }
 
@@ -1437,8 +1506,15 @@ class RecordingEngine(
                 lowCutFilter.processPcm16LeInPlace(buffer, alignedBytesRead)
 
                 val triggerCfgNow = liveTriggerConfig.normalizedForSampleRate(quality.sampleRateHz)
-                if (triggerCfgNow.preRecordSeconds != ringBufferPreSec) {
-                    ringBufferPreSec = triggerCfgNow.preRecordSeconds
+                val targetPreSec = if (triggerCfgNow.preRecordOnly) {
+                    triggerCfgNow.preRecordSeconds.coerceAtLeast(
+                        AcousticTriggerConfig.MIN_PRE_RECORD_ONLY_SECONDS
+                    )
+                } else {
+                    triggerCfgNow.preRecordSeconds
+                }
+                if (targetPreSec != ringBufferPreSec) {
+                    ringBufferPreSec = targetPreSec
                     ringBuffer = PcmRingBuffer(
                         capacityBytes = (ringBufferPreSec.toLong() * quality.bytesPerSecond).toInt(),
                         frameAlignmentBytes = frameAlign
@@ -1446,45 +1522,75 @@ class RecordingEngine(
                 }
 
                 val db = computeRmsDb(buffer, alignedBytesRead)
+                val nowElapsedPre = SystemClock.elapsedRealtime()
+                val isScreenOnFast = screenStateObserver.isScreenOnFast()
+                val projectedContinuousMs = ((continuousActivePcmBytes + alignedBytesRead) * 1000L) /
+                    quality.bytesPerSecond.coerceAtLeast(1L)
+                val activeSaverEval = BatterySaverPolicy.evaluate(
+                    isSessionActive = captureRunning,
+                    isScreenOn = isScreenOnFast,
+                    continuousRecordingElapsedMs = projectedContinuousMs,
+                    isTemporarilyAwake = nowElapsedPre < wakeUntilElapsedMs,
+                    isPaused = paused
+                )
+                val shouldEmitUi = forceImmediateUiEmit ||
+                    (nowElapsedPre - lastUiEmitElapsedMs >= activeSaverEval.uiEmitIntervalMs)
+                val modeNow = liveVisualizerMode
+                val shouldAnalyzeDisplaySpectrum = modeNow == VisualizerMode.SPECTROGRAM &&
+                    (activeSaverEval.analyzeSpectrogramEveryChunk || (isScreenOnFast && shouldEmitUi))
+
                 val triggerEval = if (triggerCfgNow.enabled) {
                     AcousticTriggerEvaluator.evaluate(
                         pcmBytes = buffer,
                         lengthBytes = alignedBytesRead,
                         sampleRateHz = quality.sampleRateHz,
-                        config = triggerCfgNow
+                        config = triggerCfgNow,
+                        precomputedFullRmsDb = db,
+                        scratch = fftScratch,
+                        captureTailSpectrum = shouldAnalyzeDisplaySpectrum
                     )
                 } else {
                     null
                 }
 
                 if (writer == null) {
-                    // Armed background trigger standby
-                    if (!triggerCfgNow.enabled) {
+                    // Armed background buffer standby (Trigger or Pre-Record Only)
+                    if (!triggerCfgNow.isArmedBufferMode) {
                         triggerNextNowRequested = false
                         silenceElapsedMs = 0L
                         ringBuffer.clear()
                         openNextWriter()
-                        writePcmWithSegmentPolicy(buffer, alignedBytesRead, triggerModeActive = false)
-                    } else if (triggerEval?.isTriggered == true || triggerNextNowRequested) {
+                        writePcmWithSegmentPolicy(buffer, alignedBytesRead, armedModeActive = false)
+                    } else if ((triggerCfgNow.enabled && triggerEval?.isTriggered == true) ||
+                        triggerNextNowRequested
+                    ) {
                         triggerNextNowRequested = false
                         silenceElapsedMs = 0L
                         openNextWriter()
                         val preRecordPcm = ringBuffer.drainChronological()
                         if (preRecordPcm.isNotEmpty()) {
-                            writePcmWithSegmentPolicy(preRecordPcm, preRecordPcm.size, triggerModeActive = true)
+                            writePcmWithSegmentPolicy(
+                                preRecordPcm,
+                                preRecordPcm.size,
+                                armedModeActive = true
+                            )
                         }
                         if (captureRunning && writer != null) {
-                            writePcmWithSegmentPolicy(buffer, alignedBytesRead, triggerModeActive = true)
+                            writePcmWithSegmentPolicy(
+                                buffer,
+                                alignedBytesRead,
+                                armedModeActive = true
+                            )
                         }
                     } else {
                         ringBuffer.write(buffer, alignedBytesRead)
                     }
                 } else {
-                    // Actively writing triggered or continuous/interval segment
+                    // Actively writing triggered, pre-rec captured, or continuous/interval segment
                     val wroteCleanly = writePcmWithSegmentPolicy(
                         pcmBytes = buffer,
                         byteCount = alignedBytesRead,
-                        triggerModeActive = triggerCfgNow.enabled
+                        armedModeActive = triggerCfgNow.isArmedBufferMode
                     )
                     if (wroteCleanly && triggerCfgNow.enabled && writer != null) {
                         val chunkDurationMs = (alignedBytesRead.toLong() * 1000L) /
@@ -1513,19 +1619,8 @@ class RecordingEngine(
 
                 if (isHardwareRecording) {
                     continuousActivePcmBytes += alignedBytesRead
-                    val continuousElapsedMs = (continuousActivePcmBytes * 1000L) /
-                        quality.bytesPerSecond.coerceAtLeast(1L)
-                    val isScreenOnNow = screenStateObserver.isScreenOnNow()
-                    val nowElapsed = SystemClock.elapsedRealtime()
-                    val activeSaverEval = BatterySaverPolicy.evaluate(
-                        isSessionActive = captureRunning,
-                        isScreenOn = isScreenOnNow,
-                        continuousRecordingElapsedMs = continuousElapsedMs,
-                        isTemporarilyAwake = nowElapsed < wakeUntilElapsedMs,
-                        isPaused = paused
-                    )
-                    val shouldEmitUi = forceImmediateUiEmit ||
-                        (nowElapsed - lastUiEmitElapsedMs >= activeSaverEval.uiEmitIntervalMs)
+                    val continuousElapsedMs = projectedContinuousMs
+                    val nowElapsed = nowElapsedPre
 
                     if (db > peakDb) peakDb = db
                     val normalized = ((db - RecordingState.MIN_DB) / (0f - RecordingState.MIN_DB))
@@ -1534,15 +1629,13 @@ class RecordingEngine(
                     System.arraycopy(waveform, 1, waveform, 0, waveform.size - 1)
                     waveform[waveform.size - 1] = normalized
 
-                    val modeNow = liveVisualizerMode
                     if (modeNow == VisualizerMode.SPECTROGRAM) {
-                        val shouldAnalyzeDisplaySpectrum = activeSaverEval.analyzeSpectrogramEveryChunk ||
-                            (isScreenOnNow && shouldEmitUi)
                         if (shouldAnalyzeDisplaySpectrum) {
-                            val specCol = SpectrogramAnalyzer.analyzePcmChunk(
+                            val specCol = triggerEval?.tailSpectrum ?: SpectrogramAnalyzer.analyzePcmChunk(
                                 pcmBytes = buffer,
                                 lengthBytes = alignedBytesRead,
-                                sampleRateHz = quality.sampleRateHz
+                                sampleRateHz = quality.sampleRateHz,
+                                scratch = fftScratch
                             )
                             if (spectrogramHistory.size >= SpectrogramAnalyzer.SPECTROGRAM_COLUMN_COUNT) {
                                 spectrogramHistory.removeFirst()
@@ -1566,11 +1659,12 @@ class RecordingEngine(
                         val totalElapsedMs = (totalSessionPcmBytes * 1000L) / quality.bytesPerSecond
                         val activeStatus = when {
                             paused -> RecordingStatus.PAUSED
-                            writer == null && triggerCfgNow.enabled -> RecordingStatus.ARMED_TRIGGER
+                            writer == null && triggerCfgNow.isArmedBufferMode -> armedStatusFor(triggerCfgNow)
                             else -> RecordingStatus.RECORDING
                         }
                         _state.value = _state.value.copy(
                             status = activeStatus,
+                            workflowMode = liveWorkflowMode,
                             continuousNoGap = liveContinuousNoGap,
                             schedule = liveSchedule,
                             batteryProtectionEnabled = liveBatteryProtectionEnabled,
@@ -1605,7 +1699,7 @@ class RecordingEngine(
                             } else {
                                 0L
                             },
-                            triggerPreRecordBufferedMs = if (writer == null && triggerCfgNow.enabled) {
+                            triggerPreRecordBufferedMs = if (writer == null && triggerCfgNow.isArmedBufferMode) {
                                 ringBuffer.bufferedDurationMs(quality.bytesPerSecond)
                             } else {
                                 0L
@@ -1632,6 +1726,7 @@ class RecordingEngine(
                 sessionGpsCoordinate = null
                 pendingOneTimeTaggedFiles.clear()
             }
+            batteryMonitor.updateDrainBucket(BatteryDrainBucket.IDLE_BACKGROUND)
             batteryMonitor.clearSessionStart()
 
             val lingeringWriter = writer
@@ -1673,6 +1768,7 @@ class RecordingEngine(
             val terminalError = sessionErrorMessage ?: _state.value.errorMessage
             _state.value = RecordingState(
                 status = RecordingStatus.IDLE,
+                workflowMode = liveWorkflowMode,
                 continuousNoGap = liveContinuousNoGap,
                 schedule = liveSchedule,
                 batteryProtectionEnabled = liveBatteryProtectionEnabled,

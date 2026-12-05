@@ -50,6 +50,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -350,6 +351,10 @@ fun SpectrogramCanvas(
     val currentOnRangeChange by rememberUpdatedState(onFreqRangeChanged)
     val currentOnToggleExpand by rememberUpdatedState(onToggleExpand)
 
+    val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(5f, 7f), 0f) }
+    val trigDash = remember { PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f) }
+    val gridSteps = remember(isExpanded) { if (isExpanded) listOf(0.25f, 0.5f, 0.75f) else listOf(0.5f) }
+
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -360,6 +365,7 @@ fun SpectrogramCanvas(
             .testTag("live_spectrogram_canvas")
             .semantics {
                 contentDescription = when (status) {
+                    RecordingStatus.ARMED_PRE_RECORD -> "Pre-record buffer spectrogram monitoring. Tap to expand or collapse."
                     RecordingStatus.ARMED_TRIGGER -> "Acoustic trigger spectrogram monitoring. Tap to expand or collapse."
                     RecordingStatus.RECORDING -> "Live audio spectrogram active. Tap to expand or collapse."
                     RecordingStatus.PAUSED -> "Audio spectrogram paused. Tap to expand or collapse."
@@ -466,8 +472,6 @@ fun SpectrogramCanvas(
             }
 
             // Horizontal frequency reference lines across current zoomed window
-            val dashEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 7f), 0f)
-            val gridSteps = if (isExpanded) listOf(0.25f, 0.5f, 0.75f) else listOf(0.5f)
             gridSteps.forEach { frac ->
                 val y = height * frac
                 drawLine(
@@ -484,7 +488,6 @@ fun SpectrogramCanvas(
                 val normTrig = triggerConfig.normalizedForSampleRate(sampleRateHz)
                 val trigLowFrac = (normTrig.minFreqHz.toFloat() / nyquistHz.toFloat()).coerceIn(0f, 1f)
                 val trigHighFrac = (normTrig.maxFreqHz.toFloat() / nyquistHz.toFloat()).coerceIn(trigLowFrac, 1f)
-                val trigDash = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
                 val trigBorderCol = Color(0xFF4FD1C5)
 
                 if (trigHighFrac < endFrac) {
@@ -530,7 +533,9 @@ fun SpectrogramCanvas(
             }
 
             // Peak frequency indicator tick when active peak falls in visible zoomed range
-            if ((status == RecordingStatus.RECORDING || status == RecordingStatus.ARMED_TRIGGER) &&
+            if ((status == RecordingStatus.RECORDING ||
+                    status == RecordingStatus.ARMED_TRIGGER ||
+                    status == RecordingStatus.ARMED_PRE_RECORD) &&
                 peakFrequencyHz > 0
             ) {
                 val peakNormInFull = peakFrequencyHz.toFloat() / nyquistHz.toFloat()
@@ -577,6 +582,7 @@ fun SpectrogramCanvas(
             verticalAlignment = Alignment.CenterVertically
         ) {
             val statusLabel = when (status) {
+                RecordingStatus.ARMED_PRE_RECORD -> String.format(Locale.US, "PRE-REC • %.1f dBFS", currentLevelDb)
                 RecordingStatus.ARMED_TRIGGER -> String.format(Locale.US, "ARMED • %.1f dBFS", currentLevelDb)
                 RecordingStatus.RECORDING -> String.format(Locale.US, "FFT 512 • %.1f dBFS", currentLevelDb)
                 RecordingStatus.PAUSED -> "SPECTROGRAM PAUSED"
@@ -590,7 +596,8 @@ fun SpectrogramCanvas(
                 style = MaterialTheme.typography.labelSmall,
                 color = when (status) {
                     RecordingStatus.RECORDING -> accentPeach
-                    RecordingStatus.ARMED_TRIGGER -> Color(0xFF64E1D5)
+                    RecordingStatus.ARMED_TRIGGER,
+                    RecordingStatus.ARMED_PRE_RECORD -> Color(0xFF64E1D5)
                     else -> labelMuted
                 }
             )
@@ -599,7 +606,9 @@ fun SpectrogramCanvas(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                val liveSpectrum = status == RecordingStatus.RECORDING || status == RecordingStatus.ARMED_TRIGGER
+                val liveSpectrum = status == RecordingStatus.RECORDING ||
+                    status == RecordingStatus.ARMED_TRIGGER ||
+                    status == RecordingStatus.ARMED_PRE_RECORD
                 val peakFreqText = if (liveSpectrum && peakFrequencyHz > 0) {
                     "PEAK ${SpectrogramZoomMath.formatFreqAxisHz(peakFrequencyHz)}"
                 } else if (isExpanded) {
@@ -923,6 +932,12 @@ fun WaveformCanvas(
     val tertiaryColor = MaterialTheme.colorScheme.tertiary
     val gridColor = MaterialTheme.colorScheme.outlineVariant
     val bgColor = MaterialTheme.colorScheme.surfaceContainerLowest
+    val bgBottomColor = MaterialTheme.colorScheme.surfaceContainerLow
+    val bgBrush = remember(bgColor, bgBottomColor) {
+        Brush.verticalGradient(colors = listOf(bgColor, bgBottomColor))
+    }
+    val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(6f, 8f), 0f) }
+    val threshDash = remember { PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f) }
     val borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
     val idleBarColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.25f)
 
@@ -931,18 +946,12 @@ fun WaveformCanvas(
             .fillMaxWidth()
             .height(100.dp)
             .clip(RoundedCornerShape(18.dp))
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        bgColor,
-                        MaterialTheme.colorScheme.surfaceContainerLow
-                    )
-                )
-            )
+            .background(bgBrush)
             .border(1.dp, borderColor, RoundedCornerShape(18.dp))
             .testTag("live_waveform_canvas")
             .semantics {
                 contentDescription = when (status) {
+                    RecordingStatus.ARMED_PRE_RECORD -> "Pre-record buffer waveform monitoring"
                     RecordingStatus.ARMED_TRIGGER -> "Acoustic trigger waveform monitoring"
                     RecordingStatus.RECORDING -> "Live audio waveform active"
                     RecordingStatus.PAUSED -> "Audio waveform paused"
@@ -963,7 +972,6 @@ fun WaveformCanvas(
             val midY = height / 2f
 
             // Subtle technical oscilloscope gridlines
-            val dashEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 8f), 0f)
             drawLine(
                 color = gridColor.copy(alpha = 0.65f),
                 start = Offset(0f, midY),
@@ -994,7 +1002,6 @@ fun WaveformCanvas(
 
             if (triggerConfig.enabled) {
                 val threshHalfOffset = (threshAmp * height * 0.9f) / 2f
-                val threshDash = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
                 drawLine(
                     color = secondaryColor.copy(alpha = 0.72f),
                     start = Offset(0f, midY - threshHalfOffset),
@@ -1037,6 +1044,7 @@ fun WaveformCanvas(
                     status == RecordingStatus.WAITING_INTERVAL -> secondaryColor.copy(alpha = 0.3f)
                     status == RecordingStatus.WAITING_SCHEDULE -> tertiaryColor.copy(alpha = 0.3f)
                     status == RecordingStatus.PAUSED -> secondaryColor.copy(alpha = 0.45f)
+                    status == RecordingStatus.ARMED_PRE_RECORD -> tertiaryColor.copy(alpha = 0.85f)
                     status == RecordingStatus.ARMED_TRIGGER -> {
                         if (amp >= threshAmp) primaryColor else tertiaryColor.copy(alpha = 0.78f)
                     }
@@ -1063,6 +1071,7 @@ fun WaveformCanvas(
             verticalAlignment = Alignment.Top
         ) {
             val dbLabel = when (status) {
+                RecordingStatus.ARMED_PRE_RECORD -> String.format(Locale.US, "PRE-REC • %.1f dBFS", currentLevelDb)
                 RecordingStatus.ARMED_TRIGGER -> String.format(Locale.US, "ARMED • %.1f dBFS", currentLevelDb)
                 RecordingStatus.RECORDING -> String.format(Locale.US, "%.1f dBFS", currentLevelDb)
                 RecordingStatus.PAUSED -> "INPUT PAUSED"
@@ -1075,7 +1084,10 @@ fun WaveformCanvas(
             Text(
                 text = dbLabel,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (status == RecordingStatus.RECORDING || status == RecordingStatus.ARMED_TRIGGER) {
+                color = if (status == RecordingStatus.RECORDING ||
+                    status == RecordingStatus.ARMED_TRIGGER ||
+                    status == RecordingStatus.ARMED_PRE_RECORD
+                ) {
                     MaterialTheme.colorScheme.tertiary
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
@@ -1122,6 +1134,11 @@ fun PlaybackWaveformCanvas(
     val tertiaryColor = MaterialTheme.colorScheme.tertiary
     val gridColor = MaterialTheme.colorScheme.outlineVariant
     val bgColor = MaterialTheme.colorScheme.surfaceContainerLowest
+    val bgBottomColor = MaterialTheme.colorScheme.surfaceContainerLow
+    val bgBrush = remember(bgColor, bgBottomColor) {
+        Brush.verticalGradient(colors = listOf(bgColor, bgBottomColor))
+    }
+    val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(6f, 8f), 0f) }
     val borderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
     val idleBarColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.25f)
 
@@ -1146,14 +1163,7 @@ fun PlaybackWaveformCanvas(
             .fillMaxWidth()
             .height(90.dp)
             .clip(RoundedCornerShape(18.dp))
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        bgColor,
-                        MaterialTheme.colorScheme.surfaceContainerLow
-                    )
-                )
-            )
+            .background(bgBrush)
             .border(1.dp, borderColor, RoundedCornerShape(18.dp))
             .testTag("playback_waveform_canvas")
             .semantics {
@@ -1274,7 +1284,6 @@ fun PlaybackWaveformCanvas(
             val height = size.height
             val midY = height / 2f
 
-            val dashEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 8f), 0f)
             drawLine(
                 color = gridColor.copy(alpha = 0.65f),
                 start = Offset(0f, midY),
@@ -1485,6 +1494,10 @@ fun PlaybackSpectrogramCanvas(
     val currentMinTimeSpan by rememberUpdatedState(minTimeSpan)
     val currentOnTimeRangeChange by rememberUpdatedState(onTimeRangeChanged)
     val currentOnToggleExpand by rememberUpdatedState(onToggleExpand)
+
+    val playbackDashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(5f, 7f), 0f) }
+    val playbackGridSteps = remember(isExpanded) { if (isExpanded) listOf(0.25f, 0.5f, 0.75f) else listOf(0.5f) }
+    val playbackTimeGridSteps = remember { listOf(0.25f, 0.5f, 0.75f) }
 
     Box(
         modifier = modifier
@@ -1699,28 +1712,26 @@ fun PlaybackSpectrogramCanvas(
                 }
             }
 
-            val dashEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 7f), 0f)
-            val gridSteps = if (isExpanded) listOf(0.25f, 0.5f, 0.75f) else listOf(0.5f)
-            gridSteps.forEach { frac ->
+            playbackGridSteps.forEach { frac ->
                 val y = height * frac
                 drawLine(
                     color = gridColor.copy(alpha = 0.5f),
                     start = Offset(0f, y),
                     end = Offset(width, y),
                     strokeWidth = 0.9.dp.toPx(),
-                    pathEffect = dashEffect
+                    pathEffect = playbackDashEffect
                 )
             }
 
             if (isTimeZoomed) {
-                listOf(0.25f, 0.5f, 0.75f).forEach { frac ->
+                playbackTimeGridSteps.forEach { frac ->
                     val x = width * frac
                     drawLine(
                         color = gridColor.copy(alpha = 0.3f),
                         start = Offset(x, 0f),
                         end = Offset(x, height),
                         strokeWidth = 0.8.dp.toPx(),
-                        pathEffect = dashEffect
+                        pathEffect = playbackDashEffect
                     )
                 }
             }

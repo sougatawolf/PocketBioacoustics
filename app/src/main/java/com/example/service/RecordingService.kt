@@ -11,11 +11,13 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.example.MainActivity
 import com.example.R
 import com.example.WaveLoopApplication
+import com.example.audio.CaptureTriggerMode
 import com.example.audio.GpsTagMode
 import com.example.audio.RecordingState
 import com.example.audio.RecordingStatus
@@ -34,6 +36,29 @@ class RecordingService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var stateObserverJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var notificationManager: NotificationManager? = null
+    private var lastNotificationPostMs: Long = 0L
+    private var lastNotificationStatus: RecordingStatus? = null
+    private var lastNotificationSegment: Int = -1
+    private var lastNotificationSaver: Boolean? = null
+    private var lastNotificationTriggerMode: CaptureTriggerMode? = null
+    private var lastNotificationFileName: String? = null
+
+    private val openAppPendingIntent: PendingIntent by lazy {
+        PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+    private val resumePendingIntent by lazy { servicePendingIntent(ACTION_RESUME, 1) }
+    private val pausePendingIntent by lazy { servicePendingIntent(ACTION_PAUSE, 2) }
+    private val triggerNowPendingIntent by lazy { servicePendingIntent(ACTION_TRIGGER_NOW, 3) }
+    private val splitPendingIntent by lazy { servicePendingIntent(ACTION_SPLIT, 3) }
+    private val stopPendingIntent by lazy { servicePendingIntent(ACTION_STOP, 4) }
 
     private val app: WaveLoopApplication
         get() = application as WaveLoopApplication
@@ -42,6 +67,7 @@ class RecordingService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         createNotificationChannel()
     }
 
@@ -110,6 +136,7 @@ class RecordingService : Service() {
 
     private fun promoteToForeground(state: RecordingState) {
         val notification = buildNotification(state)
+        recordNotificationPosted(state)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val includeLocation = state.gpsTagMode != GpsTagMode.OFF &&
                 app.gpsTagManager.hasLocationPermission()
@@ -129,25 +156,42 @@ class RecordingService : Service() {
         }
     }
 
+    private fun recordNotificationPosted(state: RecordingState) {
+        lastNotificationPostMs = SystemClock.elapsedRealtime()
+        lastNotificationStatus = state.status
+        lastNotificationSegment = state.segmentNumber
+        lastNotificationSaver = state.batterySaverActive
+        lastNotificationTriggerMode = state.triggerConfig.effectiveMode
+        lastNotificationFileName = state.currentFileName
+    }
+
     private fun updateNotification(state: RecordingState) {
-        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val now = SystemClock.elapsedRealtime()
+        val triggerMode = state.triggerConfig.effectiveMode
+        val discreteChanged = state.status != lastNotificationStatus ||
+            state.segmentNumber != lastNotificationSegment ||
+            state.batterySaverActive != lastNotificationSaver ||
+            triggerMode != lastNotificationTriggerMode ||
+            state.currentFileName != lastNotificationFileName
+        if (!discreteChanged && (now - lastNotificationPostMs) < NOTIFICATION_UPDATE_INTERVAL_MS) {
+            return
+        }
+        val manager = notificationManager
+            ?: (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).also {
+                notificationManager = it
+            }
+        recordNotificationPosted(state)
         manager.notify(NOTIFICATION_ID, buildNotification(state))
     }
 
     private fun buildNotification(state: RecordingState): Notification {
-        val openAppIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        val openAppIntent = openAppPendingIntent
 
         val isPaused = state.status == RecordingStatus.PAUSED
         val isLowBatteryPaused = state.status == RecordingStatus.PAUSED_LOW_BATTERY
         val isIntervalWaiting = state.status == RecordingStatus.WAITING_INTERVAL
         val isScheduleWaiting = state.status == RecordingStatus.WAITING_SCHEDULE
+        val isArmedPreRec = state.status == RecordingStatus.ARMED_PRE_RECORD
         val isArmedTrigger = state.status == RecordingStatus.ARMED_TRIGGER
         val isTriggeredRecording = state.status == RecordingStatus.RECORDING && state.triggerConfig.enabled
         val segElapsed = Formatters.formatDurationHms(state.currentSegmentElapsedMs)
@@ -158,21 +202,43 @@ class RecordingService : Service() {
         val title = when {
             isLowBatteryPaused -> "Low Battery Guard • Paused"
             isPaused -> "Paused • Segment #${state.segmentNumber}"
-            isScheduleWaiting -> "Schedule Wait • ${state.schedule.mode.label}"
+            isScheduleWaiting -> "Schedule Wait • ${state.effectiveSchedule.mode.label}"
+            isArmedPreRec -> "Armed • Pre-Record Buffer"
             isArmedTrigger -> "Armed • Trigger Monitoring"
             isIntervalWaiting -> "Interval Wait • Next Seg #${state.segmentNumber + 1}"
             isTriggeredRecording -> "Triggered REC • Segment #${state.segmentNumber}"
-            else -> "Recording WAV • Segment #${state.segmentNumber}"
+            else -> "Recording ${state.fileFormat.label} • Segment #${state.segmentNumber}"
         }
 
         val baseBody = when {
             isLowBatteryPaused ->
-                "Battery at $batteryLevel% (< ${state.minBatteryThresholdPercent}% limit). WAV saved safely."
+                "Battery at $batteryLevel% (< ${state.minBatteryThresholdPercent}% limit). Audio saved safely."
             isScheduleWaiting -> {
-                val startText = state.nextScheduleWindowStartMinute?.let {
-                    RecordingSchedule.formatTimeOfDayFull(it)
-                } ?: state.schedule.summaryLabel()
-                "Starts $startText (in ${Formatters.formatDurationHms(state.nextCycleCountdownMs)})"
+                val sched = state.effectiveSchedule
+                val nowCal = java.util.Calendar.getInstance()
+                val nextEpochMs = sched.nextEffectiveStartEpochMs(nowCal)
+                if (nextEpochMs != null &&
+                    (sched.hasFutureStart(nowCal.timeInMillis) ||
+                        state.nextCycleCountdownMs >= 24 * 60 * 60 * 1000L)
+                ) {
+                    "Starts ${RecordingSchedule.formatScheduledDateTimeShort(nextEpochMs)} (in ${
+                        RecordingSchedule.formatCountdownCompact(state.nextCycleCountdownMs)
+                    })"
+                } else {
+                    val startText = state.nextScheduleWindowStartMinute?.let {
+                        RecordingSchedule.formatTimeOfDayFull(it)
+                    } ?: sched.summaryLabel()
+                    "Starts $startText (in ${Formatters.formatDurationHms(state.nextCycleCountdownMs)})"
+                }
+            }
+            isArmedPreRec -> {
+                val bufferedSec = state.triggerPreRecordBufferedMs / 1000.0
+                String.format(
+                    java.util.Locale.US,
+                    "Pre %.1f/%ds ready • Tap Capture to save",
+                    bufferedSec,
+                    state.triggerConfig.preRecordSeconds
+                )
             }
             isArmedTrigger -> {
                 val band = state.triggerConfig.bandSummaryLabel(state.quality.sampleRateHz)
@@ -190,15 +256,15 @@ class RecordingService : Service() {
                 }
                 "$band ≥ $thresh • $pre"
             }
-            isIntervalWaiting -> "Next $recDurationText WAV in ${
+            isIntervalWaiting -> "Next $recDurationText ${state.fileFormat.label} in ${
                 Formatters.formatDurationHms(state.nextCycleCountdownMs)
             }"
             isTriggeredRecording ->
                 "$segElapsed • Auto-stop in ${
                     Formatters.formatDurationHms(state.triggerAutoStopRemainingMs)
                 } if silent"
-            state.continuousNoGap ->
-                "$segElapsed / $recDurationText • Continuous WAV loop"
+            state.effectiveContinuousNoGap ->
+                "$segElapsed / $recDurationText • Continuous ${state.fileFormat.label} loop"
             else -> "$segElapsed / $recDurationText • Then wait $intervalText"
         }
         val body = if (state.batterySaverActive && !isLowBatteryPaused) {
@@ -212,33 +278,38 @@ class RecordingService : Service() {
             isPaused -> NotificationCompat.Action(
                 android.R.drawable.ic_media_play,
                 "Resume",
-                servicePendingIntent(ACTION_RESUME, 1)
+                resumePendingIntent
             )
             else -> NotificationCompat.Action(
                 android.R.drawable.ic_media_pause,
                 "Pause",
-                servicePendingIntent(ACTION_PAUSE, 2)
+                pausePendingIntent
             )
         }
 
         val secondaryAction = when {
             isLowBatteryPaused || isScheduleWaiting -> null
+            isArmedPreRec -> NotificationCompat.Action(
+                android.R.drawable.ic_media_play,
+                "Capture",
+                triggerNowPendingIntent
+            )
             isIntervalWaiting || isArmedTrigger -> NotificationCompat.Action(
                 android.R.drawable.ic_media_play,
                 "Record Now",
-                servicePendingIntent(ACTION_TRIGGER_NOW, 3)
+                triggerNowPendingIntent
             )
             else -> NotificationCompat.Action(
                 android.R.drawable.ic_menu_add,
                 "Split",
-                servicePendingIntent(ACTION_SPLIT, 3)
+                splitPendingIntent
             )
         }
 
         val stopAction = NotificationCompat.Action(
             android.R.drawable.ic_menu_close_clear_cancel,
             "Stop",
-            servicePendingIntent(ACTION_STOP, 4)
+            stopPendingIntent
         )
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -321,6 +392,7 @@ class RecordingService : Service() {
     companion object {
         private const val CHANNEL_ID = "waveloop_recording_channel"
         private const val NOTIFICATION_ID = 4101
+        private const val NOTIFICATION_UPDATE_INTERVAL_MS = 1000L
 
         const val ACTION_START = "com.example.waveloop.ACTION_START"
         const val ACTION_PAUSE = "com.example.waveloop.ACTION_PAUSE"

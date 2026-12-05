@@ -9,15 +9,18 @@ import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
 import com.example.WaveLoopApplication
 import com.example.audio.AcousticTriggerConfig
+import com.example.audio.AirplaneModeObserver
 import com.example.audio.AudioCapabilities
 import com.example.audio.AudioCapabilityProber
 import com.example.audio.AudioInputSource
 import com.example.audio.AudioPlaybackManager
 import com.example.audio.AudioQuality
+import com.example.audio.BatteryDrainBucket
 import com.example.audio.BatteryMonitor
 import com.example.audio.BatteryPowerEstimator
 import com.example.audio.BatterySnapshot
 import com.example.audio.BatteryUsageEstimate
+import com.example.audio.CaptureWorkflowMode
 import com.example.audio.GpsTagMode
 import com.example.audio.PlaybackState
 import com.example.audio.RecordingEngine
@@ -98,6 +101,33 @@ private data class VisualizationMerge(
     val timeRange: ClosedFloatingPointRange<Float>
 )
 
+private data class BatteryEstimateEngineSlice(
+    val isIdle: Boolean,
+    val workflowMode: CaptureWorkflowMode,
+    val continuousNoGap: Boolean,
+    val schedule: RecordingSchedule,
+    val batteryProtectionEnabled: Boolean,
+    val minBatteryThresholdPercent: Int,
+    val targetRecordingDurationSeconds: Int,
+    val targetIntervalSeconds: Int,
+    val quality: AudioQuality,
+    val visualizerMode: VisualizerMode,
+    val gpsTagMode: GpsTagMode,
+    val triggerConfig: AcousticTriggerConfig
+)
+
+private data class StorageEstimateEngineSlice(
+    val isIdle: Boolean,
+    val workflowMode: CaptureWorkflowMode,
+    val continuousNoGap: Boolean,
+    val schedule: RecordingSchedule,
+    val targetRecordingDurationSeconds: Int,
+    val targetIntervalSeconds: Int,
+    val quality: AudioQuality,
+    val fileFormat: RecordingFileFormat,
+    val triggerConfig: AcousticTriggerConfig
+)
+
 data class UpdateUiState(
     val installedVersion: String = BuildConfig.VERSION_NAME,
     val installedVersionCode: Int = BuildConfig.VERSION_CODE,
@@ -116,7 +146,8 @@ class RecorderViewModel(
     private val storageMonitor: StorageMonitor,
     private val recordingEngine: RecordingEngine,
     private val playbackManager: AudioPlaybackManager,
-    private val updateChecker: GitHubUpdateChecker
+    private val updateChecker: GitHubUpdateChecker,
+    private val airplaneModeObserver: AirplaneModeObserver
 ) : ViewModel() {
 
     val recordingState: StateFlow<RecordingState> = recordingEngine.state
@@ -125,6 +156,8 @@ class RecorderViewModel(
 
     val batterySnapshot: StateFlow<BatterySnapshot> = batteryMonitor.snapshot
 
+    val isAirplaneModeOn: StateFlow<Boolean> = airplaneModeObserver.isAirplaneModeOn
+
     val settings: StateFlow<RecorderSettings> = preferencesRepository.settingsFlow
         .stateIn(
             scope = viewModelScope,
@@ -132,37 +165,75 @@ class RecorderViewModel(
             initialValue = RecorderSettings()
         )
 
+    private val batteryEngineSlice = recordingEngine.state
+        .map { recState ->
+            BatteryEstimateEngineSlice(
+                isIdle = recState.status == RecordingStatus.IDLE,
+                workflowMode = recState.workflowMode,
+                continuousNoGap = recState.continuousNoGap,
+                schedule = recState.schedule,
+                batteryProtectionEnabled = recState.batteryProtectionEnabled,
+                minBatteryThresholdPercent = recState.minBatteryThresholdPercent,
+                targetRecordingDurationSeconds = recState.targetRecordingDurationSeconds,
+                targetIntervalSeconds = recState.targetIntervalSeconds,
+                quality = recState.quality,
+                visualizerMode = recState.visualizerMode,
+                gpsTagMode = recState.gpsTagMode,
+                triggerConfig = recState.triggerConfig
+            )
+        }
+        .distinctUntilChanged()
+
+    private val storageEngineSlice = recordingEngine.state
+        .map { recState ->
+            StorageEstimateEngineSlice(
+                isIdle = recState.status == RecordingStatus.IDLE,
+                workflowMode = recState.workflowMode,
+                continuousNoGap = recState.continuousNoGap,
+                schedule = recState.schedule,
+                targetRecordingDurationSeconds = recState.targetRecordingDurationSeconds,
+                targetIntervalSeconds = recState.targetIntervalSeconds,
+                quality = recState.quality,
+                fileFormat = recState.fileFormat,
+                triggerConfig = recState.triggerConfig
+            )
+        }
+        .distinctUntilChanged()
+
     val batteryUsageEstimate: StateFlow<BatteryUsageEstimate> = combine(
         batteryMonitor.snapshot,
-        recordingEngine.state,
-        settings
-    ) { snapshot, recState, storedSettings ->
-        val activeQuality = if (recState.status == RecordingStatus.IDLE) {
-            storedSettings.quality
+        batteryEngineSlice,
+        settings,
+        airplaneModeObserver.isAirplaneModeOn,
+        batteryMonitor.calibrationProfile
+    ) { snapshot, recSlice, storedSettings, airplaneOn, calibrationProfile ->
+        val isIdle = recSlice.isIdle
+        val activeWorkflow = if (isIdle) storedSettings.workflowMode else recSlice.workflowMode
+        val activeTrigger = if (isIdle) storedSettings.acousticTrigger else recSlice.triggerConfig
+        val effectiveContinuous = activeWorkflow == CaptureWorkflowMode.HANDHELD ||
+            recSlice.continuousNoGap ||
+            activeTrigger.isArmedBufferMode
+        val effectiveSchedule = if (activeWorkflow == CaptureWorkflowMode.HANDHELD) {
+            RecordingSchedule()
         } else {
-            recState.quality
+            recSlice.schedule
         }
-        val activeVisualizerMode = if (recState.status == RecordingStatus.IDLE) {
-            storedSettings.visualizerMode
-        } else {
-            recState.visualizerMode
-        }
-        val activeGpsMode = if (recState.status == RecordingStatus.IDLE) {
-            storedSettings.gpsTagMode
-        } else {
-            recState.gpsTagMode
-        }
+        val activeQuality = if (isIdle) storedSettings.quality else recSlice.quality
+        val activeVisualizerMode = if (isIdle) storedSettings.visualizerMode else recSlice.visualizerMode
+        val activeGpsMode = if (isIdle) storedSettings.gpsTagMode else recSlice.gpsTagMode
         BatteryPowerEstimator.estimate(
             snapshot = snapshot,
-            protectionEnabled = recState.batteryProtectionEnabled,
-            thresholdPercent = recState.minBatteryThresholdPercent,
-            recordingDurationSeconds = recState.targetRecordingDurationSeconds,
-            intervalSeconds = recState.targetIntervalSeconds,
-            continuousNoGap = recState.continuousNoGap,
+            protectionEnabled = recSlice.batteryProtectionEnabled,
+            thresholdPercent = recSlice.minBatteryThresholdPercent,
+            recordingDurationSeconds = recSlice.targetRecordingDurationSeconds,
+            intervalSeconds = recSlice.targetIntervalSeconds,
+            continuousNoGap = effectiveContinuous,
             sampleRateHz = activeQuality.sampleRateHz,
-            schedule = recState.schedule,
+            schedule = effectiveSchedule,
             visualizerMode = activeVisualizerMode,
-            gpsTagMode = activeGpsMode
+            gpsTagMode = activeGpsMode,
+            airplaneModeActive = airplaneOn,
+            calibration = calibrationProfile
         )
     }.stateIn(
         scope = viewModelScope,
@@ -175,25 +246,37 @@ class RecorderViewModel(
             intervalSeconds = RecorderSettings.DEFAULT_INTERVAL_SECONDS,
             continuousNoGap = false,
             sampleRateHz = AudioQuality.CD_44K.sampleRateHz,
-            schedule = RecordingSchedule()
+            schedule = RecordingSchedule(),
+            airplaneModeActive = airplaneModeObserver.isAirplaneModeOn.value,
+            calibration = batteryMonitor.calibrationProfile.value
         )
     )
 
     val storageUsageEstimate: StateFlow<StorageUsageEstimate> = combine(
         storageMonitor.snapshot,
-        recordingEngine.state,
+        storageEngineSlice,
         settings
-    ) { snapshot, recState, storedSettings ->
-        val isIdle = recState.status == RecordingStatus.IDLE
-        val activeQuality = if (isIdle) storedSettings.quality else recState.quality
-        val activeFormat = if (isIdle) storedSettings.fileFormat else recState.fileFormat
+    ) { snapshot, recSlice, storedSettings ->
+        val isIdle = recSlice.isIdle
+        val activeWorkflow = if (isIdle) storedSettings.workflowMode else recSlice.workflowMode
+        val activeTrigger = if (isIdle) storedSettings.acousticTrigger else recSlice.triggerConfig
+        val effectiveContinuous = activeWorkflow == CaptureWorkflowMode.HANDHELD ||
+            recSlice.continuousNoGap ||
+            activeTrigger.isArmedBufferMode
+        val effectiveSchedule = if (activeWorkflow == CaptureWorkflowMode.HANDHELD) {
+            RecordingSchedule()
+        } else {
+            recSlice.schedule
+        }
+        val activeQuality = if (isIdle) storedSettings.quality else recSlice.quality
+        val activeFormat = if (isIdle) storedSettings.fileFormat else recSlice.fileFormat
         StorageEstimator.estimate(
             snapshot = snapshot,
             bytesPerSecond = activeQuality.bytesPerSecondFor(activeFormat),
-            recordingDurationSeconds = recState.targetRecordingDurationSeconds,
-            intervalSeconds = recState.targetIntervalSeconds,
-            continuousNoGap = recState.continuousNoGap,
-            schedule = recState.schedule
+            recordingDurationSeconds = recSlice.targetRecordingDurationSeconds,
+            intervalSeconds = recSlice.targetIntervalSeconds,
+            continuousNoGap = effectiveContinuous,
+            schedule = effectiveSchedule
         )
     }.stateIn(
         scope = viewModelScope,
@@ -337,7 +420,9 @@ class RecorderViewModel(
             if (!initialSettings.hasCompletedUiTour &&
                 recordingEngine.state.value.status == RecordingStatus.IDLE
             ) {
-                _uiTourState.value = UiTourNavigator.start()
+                _uiTourState.value = UiTourNavigator.start(
+                    UiTourCatalog.stepsForWorkflow(initialSettings.workflowMode)
+                )
             }
             runLaunchUpdateCheckOnce(initialSettings)
         }
@@ -399,6 +484,47 @@ class RecorderViewModel(
                     probeAudioCapabilities(announceRateAdjustment = true)
                 }
             }
+        }
+        viewModelScope.launch {
+            combine(
+                recordingEngine.state.map { state ->
+                    Triple(state.status, state.quality.sampleRateHz, state.visualizerMode)
+                }.distinctUntilChanged(),
+                settings.map { s ->
+                    Pair(s.quality.sampleRateHz, s.visualizerMode)
+                }.distinctUntilChanged(),
+                airplaneModeObserver.isAirplaneModeOn
+            ) { recTuple, idlePair, airplaneOn ->
+                val (status, recRate, recViz) = recTuple
+                val (idleRate, idleViz) = idlePair
+                val activeRate = if (status == RecordingStatus.IDLE) idleRate else recRate
+                val activeViz = if (status == RecordingStatus.IDLE) idleViz else recViz
+                val bucket = when (status) {
+                    RecordingStatus.RECORDING,
+                    RecordingStatus.ARMED_TRIGGER,
+                    RecordingStatus.ARMED_PRE_RECORD -> BatteryDrainBucket.ACTIVE_RECORDING
+                    RecordingStatus.WAITING_INTERVAL,
+                    RecordingStatus.WAITING_SCHEDULE,
+                    RecordingStatus.PAUSED,
+                    RecordingStatus.PAUSED_LOW_BATTERY -> BatteryDrainBucket.STANDBY_WAIT
+                    RecordingStatus.IDLE -> BatteryDrainBucket.IDLE_BACKGROUND
+                }
+                val expectedMa = BatteryPowerEstimator.expectedModelDrawMa(
+                    bucket = bucket,
+                    sampleRateHz = activeRate,
+                    visualizerMode = activeViz,
+                    airplaneModeActive = airplaneOn
+                )
+                Triple(bucket, expectedMa, airplaneOn)
+            }
+                .distinctUntilChanged()
+                .collect { (bucket, expectedMa, airplaneOn) ->
+                    batteryMonitor.updateDrainContext(
+                        bucket = bucket,
+                        expectedModelMa = expectedMa,
+                        isAirplaneModeOn = airplaneOn
+                    )
+                }
         }
         probeAudioCapabilities()
     }
@@ -471,6 +597,13 @@ class RecorderViewModel(
         storageMonitor.refresh()
     }
 
+    fun releaseArchiveMemoryCache() {
+        RecordingVisualizationExtractor.clearDecodedCache()
+        if (playbackManager.state.value.activeFilePath == null) {
+            detailedSliceVisualization.value = null
+        }
+    }
+
     fun startRecording(context: Context) {
         val recState = recordingEngine.state.value
         if (batteryMonitor.isBelowThreshold(
@@ -484,6 +617,7 @@ class RecorderViewModel(
             return
         }
         playbackManager.stop()
+        releaseArchiveMemoryCache()
         RecordingService.start(context)
     }
 
@@ -532,16 +666,27 @@ class RecorderViewModel(
     }
 
     fun setContinuousNoGap(enabled: Boolean) {
-        val triggerActive = recordingEngine.state.value.triggerConfig.enabled ||
-            settings.value.acousticTrigger.enabled
-        if (!enabled && triggerActive) {
+        val armedBufferActive = recordingEngine.state.value.triggerConfig.isArmedBufferMode ||
+            settings.value.acousticTrigger.isArmedBufferMode
+        if (!enabled && armedBufferActive) {
             _transientMessage.value =
-                "Continuous (No Interval Wait) stays ON while Acoustic Trigger is enabled."
+                "Continuous (No Interval Wait) stays ON while Trigger or Pre-Record mode is enabled."
             return
         }
         recordingEngine.updateContinuousNoGapLive(enabled)
         viewModelScope.launch {
             preferencesRepository.setContinuousNoGap(enabled)
+        }
+    }
+
+    fun setWorkflowMode(mode: CaptureWorkflowMode) {
+        if (recordingEngine.state.value.status != RecordingStatus.IDLE) {
+            _transientMessage.value = "Stop active session before switching mode."
+            return
+        }
+        recordingEngine.updateWorkflowModeLive(mode)
+        viewModelScope.launch {
+            preferencesRepository.setWorkflowMode(mode)
         }
     }
 
@@ -975,7 +1120,12 @@ class RecorderViewModel(
         if (_updateUiState.value.showUpdateDialog) {
             _updateUiState.value = _updateUiState.value.copy(showUpdateDialog = false)
         }
-        _uiTourState.value = UiTourNavigator.start()
+        val activeWorkflow = if (recordingEngine.state.value.status == RecordingStatus.IDLE) {
+            settings.value.workflowMode
+        } else {
+            recordingEngine.state.value.workflowMode
+        }
+        _uiTourState.value = UiTourNavigator.start(UiTourCatalog.stepsForWorkflow(activeWorkflow))
     }
 
     fun nextUiTourStep() {
@@ -1003,6 +1153,12 @@ class RecorderViewModel(
         recordingEngine.notifyUserInteractionWake()
     }
 
+    fun refreshAirplaneMode(): Boolean = airplaneModeObserver.isAirplaneModeOnNow()
+
+    fun refreshBatteryTelemetry() {
+        batteryMonitor.refreshSnapshot()
+    }
+
     fun clearTransientMessage() {
         _transientMessage.value = null
         recordingEngine.clearError()
@@ -1020,7 +1176,8 @@ class RecorderViewModel(
                 storageMonitor = app.storageMonitor,
                 recordingEngine = app.recordingEngine,
                 playbackManager = app.playbackManager,
-                updateChecker = app.updateChecker
+                updateChecker = app.updateChecker,
+                airplaneModeObserver = app.airplaneModeObserver
             ) as T
         }
     }

@@ -35,6 +35,19 @@ object RecordingVisualizationExtractor {
     private var cachedPcmKey: String? = null
     private var cachedPcmAudio: DecodedPcmAudio? = null
 
+    fun clearDecodedCache() {
+        synchronized(pcmCacheLock) {
+            cachedPcmKey = null
+            cachedPcmAudio = null
+        }
+    }
+
+    internal fun hasCachedDecodedAudioForTest(): Boolean {
+        synchronized(pcmCacheLock) {
+            return cachedPcmAudio != null
+        }
+    }
+
     fun extract(
         file: File,
         waveformBarCount: Int = DEFAULT_WAVEFORM_BARS,
@@ -255,6 +268,7 @@ object RecordingVisualizationExtractor {
         val fftFrames = SpectrogramAnalyzer.FFT_SIZE
         val fftBuf = ByteArray(fftFrames * frameBytes)
         val monoBuf = ByteArray(fftFrames * 2)
+        val fftScratch = SpectrogramScratch()
         val columns = ArrayList<List<Float>>(spectrogramColumnCount)
         var strongestPeakHz = 0
         var strongestBinEnergy = 0f
@@ -272,7 +286,8 @@ object RecordingVisualizationExtractor {
             val result = SpectrogramAnalyzer.analyzePcmChunk(
                 pcmBytes = monoBuf,
                 lengthBytes = monoBytesLen,
-                sampleRateHz = sampleRateHz
+                sampleRateHz = sampleRateHz,
+                scratch = fftScratch
             )
             columns.add(result.bins)
             val maxBin = result.bins.maxOrNull() ?: 0f
@@ -345,6 +360,7 @@ object RecordingVisualizationExtractor {
 
         val fftFrames = SpectrogramAnalyzer.FFT_SIZE
         val monoBuf = ByteArray(fftFrames * 2)
+        val fftScratch = SpectrogramScratch()
         val columns = ArrayList<List<Float>>(spectrogramColumnCount)
         var strongestPeakHz = 0
         var strongestBinEnergy = 0f
@@ -367,7 +383,8 @@ object RecordingVisualizationExtractor {
             val result = SpectrogramAnalyzer.analyzePcmChunk(
                 pcmBytes = monoBuf,
                 lengthBytes = monoBytesLen,
-                sampleRateHz = decoded.sampleRateHz
+                sampleRateHz = decoded.sampleRateHz,
+                scratch = fftScratch
             )
             columns.add(result.bins)
             val maxBin = result.bins.maxOrNull() ?: 0f

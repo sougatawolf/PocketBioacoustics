@@ -289,6 +289,42 @@ object FlacFormat {
         }
     }
 
+    internal val CRC8_TABLE = IntArray(256).apply {
+        for (i in 0 until 256) {
+            var crc = i
+            for (b in 0 until 8) {
+                crc = if ((crc and 0x80) != 0) ((crc shl 1) xor 0x07) and 0xFF else (crc shl 1) and 0xFF
+            }
+            this[i] = crc
+        }
+    }
+
+    internal val CRC16_TABLE = IntArray(256).apply {
+        for (i in 0 until 256) {
+            var crc = i shl 8
+            for (b in 0 until 8) {
+                crc = if ((crc and 0x8000) != 0) ((crc shl 1) xor 0x8005) and 0xFFFF else (crc shl 1) and 0xFFFF
+            }
+            this[i] = crc
+        }
+    }
+
+    internal fun computeCrc8(data: ByteArray, length: Int): Int {
+        var crc = 0
+        for (i in 0 until length) {
+            crc = CRC8_TABLE[(crc xor (data[i].toInt() and 0xFF)) and 0xFF]
+        }
+        return crc
+    }
+
+    internal fun computeCrc16(data: ByteArray, length: Int): Int {
+        var crc = 0
+        for (i in 0 until length) {
+            crc = ((crc shl 8) xor CRC16_TABLE[((crc ushr 8) xor (data[i].toInt() and 0xFF)) and 0xFF]) and 0xFFFF
+        }
+        return crc
+    }
+
     internal fun sampleRateCodeFor(sampleRateHz: Int): Int {
         return when (sampleRateHz) {
             8000 -> 4
@@ -325,7 +361,12 @@ class FlacFileWriter(
     private var frameNumber = 0L
     private var closed = false
 
-    private val frameBuffer = ByteArrayOutputStream(FlacFormat.BLOCK_SIZE * 2 + 64)
+    private class DirectByteBuffer(initialCapacity: Int) : ByteArrayOutputStream(initialCapacity) {
+        fun rawBuffer(): ByteArray = buf
+        fun rawSize(): Int = count
+    }
+
+    private val frameBuffer = DirectByteBuffer(FlacFormat.BLOCK_SIZE * 2 + 64)
     private val residualBuffer = IntArray(FlacFormat.BLOCK_SIZE)
 
     init {
@@ -406,8 +447,7 @@ class FlacFileWriter(
             frameBuffer.write(bsMinusOne and 0xFF)
         }
 
-        val headerBytes = frameBuffer.toByteArray()
-        val crc8 = computeCrc8(headerBytes, headerBytes.size)
+        val crc8 = FlacFormat.computeCrc8(frameBuffer.rawBuffer(), frameBuffer.rawSize())
         frameBuffer.write(crc8)
 
         // Subframe selection: Constant -> Fixed(order 1) Rice -> Verbatim
@@ -440,13 +480,14 @@ class FlacFileWriter(
             }
         }
 
-        val frameBody = frameBuffer.toByteArray()
-        val crc16 = computeCrc16(frameBody, frameBody.size)
-        out.write(frameBody)
+        val rawBody = frameBuffer.rawBuffer()
+        val rawBodyLen = frameBuffer.rawSize()
+        val crc16 = FlacFormat.computeCrc16(rawBody, rawBodyLen)
+        out.write(rawBody, 0, rawBodyLen)
         out.write((crc16 ushr 8) and 0xFF)
         out.write(crc16 and 0xFF)
 
-        bytesWrittenToFile += (frameBody.size + 2).toLong()
+        bytesWrittenToFile += (rawBodyLen + 2).toLong()
         totalSamplesWritten += blockSamples.toLong()
         frameNumber++
     }
@@ -507,17 +548,18 @@ class FlacFileWriter(
         }
 
         // Residual coding method 0 (4-bit Rice param), partition order 0 (1 partition)
-        writeBits(0, 2)
-        writeBits(0, 4)
-        writeBits(riceParam, 4)
+        // Write 2-bit method (0), 4-bit partitionOrder (0), 4-bit riceParam as 10 bits cleanly
+        writeBits(riceParam and 0xF, 10)
 
         val mask = (1 shl riceParam) - 1
         for (i in 1 until blockSamples) {
             val r = residualBuffer[i]
             val unsignedVal = if (r >= 0) r shl 1 else ((-r) shl 1) - 1
-            val q = unsignedVal ushr riceParam
-            for (z in 0 until q) {
-                writeBits(0, 1)
+            var q = unsignedVal ushr riceParam
+            while (q > 0) {
+                val zeroChunk = minOf(q, 16)
+                writeBits(0, zeroChunk)
+                q -= zeroChunk
             }
             writeBits(1, 1)
             if (riceParam > 0) {
@@ -589,27 +631,5 @@ class FlacFileWriter(
                 out.write((0x80L or (value and 0x3FL)).toInt())
             }
         }
-    }
-
-    private fun computeCrc8(data: ByteArray, length: Int): Int {
-        var crc = 0
-        for (i in 0 until length) {
-            crc = crc xor (data[i].toInt() and 0xFF)
-            for (b in 0 until 8) {
-                crc = if ((crc and 0x80) != 0) ((crc shl 1) xor 0x07) and 0xFF else (crc shl 1) and 0xFF
-            }
-        }
-        return crc
-    }
-
-    private fun computeCrc16(data: ByteArray, length: Int): Int {
-        var crc = 0
-        for (i in 0 until length) {
-            crc = crc xor ((data[i].toInt() and 0xFF) shl 8)
-            for (b in 0 until 8) {
-                crc = if ((crc and 0x8000) != 0) ((crc shl 1) xor 0x8005) and 0xFFFF else (crc shl 1) and 0xFFFF
-            }
-        }
-        return crc
     }
 }

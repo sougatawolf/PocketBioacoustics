@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.example.data.RecorderSettings
 import com.example.data.RecordingSchedule
@@ -47,12 +48,15 @@ data class BatteryUsageEstimate(
     val visualizerExtraMa: Int = 0,
     val visualizerExtraPercent: Int = 0,
     val baselineMinutesWithoutVisualizer: Long = estimatedMinutesRemaining,
-    val gpsTagMode: GpsTagMode = GpsTagMode.OFF
+    val gpsTagMode: GpsTagMode = GpsTagMode.OFF,
+    val airplaneModeActive: Boolean = false,
+    val airplaneModeSavedMa: Int = 0
 )
 
 object BatteryPowerEstimator {
 
     private const val DEFAULT_BATTERY_CAPACITY_MAH = 4500
+    const val AIRPLANE_MODE_RADIO_SAVINGS_MA = 18.0
 
     fun isBelowThreshold(
         snapshot: BatterySnapshot,
@@ -128,6 +132,31 @@ object BatteryPowerEstimator {
         }
     }
 
+    fun expectedModelDrawMa(
+        bucket: BatteryDrainBucket,
+        sampleRateHz: Int,
+        visualizerMode: VisualizerMode = VisualizerMode.WAVEFORM,
+        airplaneModeActive: Boolean = false
+    ): Double {
+        val radioSavingsMa = if (airplaneModeActive) AIRPLANE_MODE_RADIO_SAVINGS_MA else 0.0
+        val isSpectrogram = visualizerMode == VisualizerMode.SPECTROGRAM
+        return when (bucket) {
+            BatteryDrainBucket.ACTIVE_RECORDING -> {
+                val base = (activeCurrentMaForSampleRate(sampleRateHz) - radioSavingsMa).coerceAtLeast(20.0)
+                val specExtra = if (isSpectrogram) spectrogramActiveOverheadMa(sampleRateHz) else 0.0
+                base + specExtra
+            }
+            BatteryDrainBucket.STANDBY_WAIT -> {
+                (26.0 - radioSavingsMa).coerceAtLeast(8.0)
+            }
+            BatteryDrainBucket.IDLE_BACKGROUND -> {
+                val base = (26.0 - radioSavingsMa).coerceAtLeast(8.0)
+                val specExtra = if (isSpectrogram) 14.0 else 0.0
+                base + specExtra
+            }
+        }
+    }
+
     fun estimate(
         snapshot: BatterySnapshot,
         protectionEnabled: Boolean,
@@ -138,13 +167,15 @@ object BatteryPowerEstimator {
         sampleRateHz: Int,
         schedule: RecordingSchedule,
         visualizerMode: VisualizerMode = VisualizerMode.WAVEFORM,
-        gpsTagMode: GpsTagMode = GpsTagMode.OFF
+        gpsTagMode: GpsTagMode = GpsTagMode.OFF,
+        airplaneModeActive: Boolean = false,
+        calibration: BatteryCalibrationProfile = BatteryCalibrationProfile()
     ): BatteryUsageEstimate {
         val safeLevel = snapshot.levelPercent.coerceIn(0, 100)
         val effectiveThreshold = if (protectionEnabled) thresholdPercent.coerceIn(0, 95) else 0
         val usablePercent = (safeLevel - effectiveThreshold).coerceAtLeast(0)
 
-        val estimatedCapacityMah = inferFullCapacityMah(snapshot)
+        val estimatedCapacityMah = inferFullCapacityMah(snapshot, calibration)
 
         val captureFractionInCycle = if (continuousNoGap) {
             1.0
@@ -157,8 +188,28 @@ object BatteryPowerEstimator {
         val scheduleFraction = scheduleActiveFraction(schedule)
         val effectiveActiveFraction = (captureFractionInCycle * scheduleFraction).coerceIn(0.0, 1.0)
 
-        val activeMa = activeCurrentMaForSampleRate(sampleRateHz)
-        val standbyMa = 26.0
+        val radioSavingsMa = if (airplaneModeActive) AIRPLANE_MODE_RADIO_SAVINGS_MA else 0.0
+        val baseActiveMa = activeCurrentMaForSampleRate(sampleRateHz)
+        val baseStandbyMa = 26.0
+
+        val standbyWeight = (calibration.standbyObservedMinutes / 20.0).coerceIn(0.0, 0.85)
+        val backgroundWeight = (calibration.backgroundObservedMinutes / 10.0).coerceIn(0.0, 0.75)
+        val activeWeight = (calibration.activeObservedMinutes / 15.0).coerceIn(0.0, 0.85)
+
+        val backgroundExtraMa = (calibration.calibratedBackgroundOffsetMa ?: 0.0) * backgroundWeight
+        val activeExtraMa = (calibration.calibratedActiveOffsetMa ?: 0.0) * activeWeight
+
+        val blendedStandbyRadiosOn = calibration.calibratedStandbyMa?.let { measuredStandby ->
+            baseStandbyMa * (1.0 - standbyWeight) + measuredStandby * standbyWeight
+        } ?: baseStandbyMa
+        val calibratedStandbyRadiosOn =
+            blendedStandbyRadiosOn + backgroundExtraMa * (1.0 - standbyWeight)
+        val calibratedActiveRadiosOn =
+            baseActiveMa + activeExtraMa + backgroundExtraMa * (1.0 - activeWeight)
+
+        val activeMa = (calibratedActiveRadiosOn - radioSavingsMa).coerceAtLeast(20.0)
+        val standbyMa = (calibratedStandbyRadiosOn - radioSavingsMa).coerceAtLeast(8.0)
+
         val gpsAvgMa = gpsAverageCurrentMa(
             gpsTagMode = gpsTagMode,
             recordingDurationSeconds = recordingDurationSeconds,
@@ -217,11 +268,16 @@ object BatteryPowerEstimator {
             visualizerExtraMa = extraMa,
             visualizerExtraPercent = extraPercent,
             baselineMinutesWithoutVisualizer = baselineMinutes,
-            gpsTagMode = gpsTagMode
+            gpsTagMode = gpsTagMode,
+            airplaneModeActive = airplaneModeActive,
+            airplaneModeSavedMa = if (airplaneModeActive) AIRPLANE_MODE_RADIO_SAVINGS_MA.roundToInt() else 0
         )
     }
 
-    private fun inferFullCapacityMah(snapshot: BatterySnapshot): Int {
+    private fun inferFullCapacityMah(
+        snapshot: BatterySnapshot,
+        calibration: BatteryCalibrationProfile = BatteryCalibrationProfile()
+    ): Int {
         val remainingMah = snapshot.chargeCounterMah
         val level = snapshot.levelPercent
         if (remainingMah != null && remainingMah > 100 && level in 5..100) {
@@ -230,23 +286,38 @@ object BatteryPowerEstimator {
                 return inferred
             }
         }
-        return DEFAULT_BATTERY_CAPACITY_MAH
+        return calibration.learnedCapacityMah ?: DEFAULT_BATTERY_CAPACITY_MAH
     }
 }
 
 class BatteryMonitor(private val context: Context) {
 
     private val batteryManager = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+    private val calibrator = BatteryDrainCalibrator()
     private val _snapshot = MutableStateFlow(readInitialSnapshot())
     val snapshot: StateFlow<BatterySnapshot> = _snapshot.asStateFlow()
+
+    private val _calibrationProfile = MutableStateFlow(calibrator.currentProfile())
+    val calibrationProfile: StateFlow<BatteryCalibrationProfile> = _calibrationProfile.asStateFlow()
 
     @Volatile
     private var sessionStartLevel: Int? = null
 
+    @Volatile
+    private var currentBucket: BatteryDrainBucket = BatteryDrainBucket.IDLE_BACKGROUND
+
+    @Volatile
+    private var currentExpectedModelMa: Double = 26.0
+
+    @Volatile
+    private var currentAirplaneModeOn: Boolean = false
+
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
             if (intent != null) {
-                _snapshot.value = parseIntent(intent)
+                val snap = parseIntent(intent)
+                _snapshot.value = snap
+                recordCalibrationSample(snap)
             }
         }
     }
@@ -262,6 +333,33 @@ class BatteryMonitor(private val context: Context) {
             )
         } catch (_: Exception) {
         }
+        recordCalibrationSample(_snapshot.value)
+    }
+
+    fun restoreCalibration(saved: BatteryCalibrationProfile) {
+        calibrator.restoreProfile(saved)
+        _calibrationProfile.value = calibrator.currentProfile()
+    }
+
+    fun updateDrainContext(
+        bucket: BatteryDrainBucket,
+        expectedModelMa: Double,
+        isAirplaneModeOn: Boolean
+    ) {
+        val changed = currentBucket != bucket || currentAirplaneModeOn != isAirplaneModeOn
+        currentBucket = bucket
+        currentExpectedModelMa = expectedModelMa
+        currentAirplaneModeOn = isAirplaneModeOn
+        if (changed) {
+            recordCalibrationSample(_snapshot.value)
+        }
+    }
+
+    fun updateDrainBucket(bucket: BatteryDrainBucket) {
+        if (currentBucket != bucket) {
+            currentBucket = bucket
+            recordCalibrationSample(_snapshot.value)
+        }
     }
 
     fun refreshSnapshot(): BatterySnapshot {
@@ -272,7 +370,21 @@ class BatteryMonitor(private val context: Context) {
         }
         val current = if (sticky != null) parseIntent(sticky) else readManagerFallback()
         _snapshot.value = current
+        recordCalibrationSample(current)
         return current
+    }
+
+    private fun recordCalibrationSample(snap: BatterySnapshot) {
+        val updated = calibrator.recordSample(
+            elapsedMs = SystemClock.elapsedRealtime(),
+            snapshot = snap,
+            bucket = currentBucket,
+            expectedModelMa = currentExpectedModelMa,
+            isAirplaneModeOn = currentAirplaneModeOn
+        )
+        if (updated != _calibrationProfile.value) {
+            _calibrationProfile.value = updated
+        }
     }
 
     fun markSessionStart() {

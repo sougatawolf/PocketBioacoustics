@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.doublePreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -14,6 +15,8 @@ import com.example.R
 import com.example.audio.AcousticTriggerConfig
 import com.example.audio.AudioInputSource
 import com.example.audio.AudioQuality
+import com.example.audio.BatteryCalibrationProfile
+import com.example.audio.CaptureWorkflowMode
 import com.example.audio.GpsTagMode
 import com.example.audio.LowCutFilter
 import com.example.audio.MicrophoneOption
@@ -48,10 +51,23 @@ data class RecorderSettings(
     val customRecordingsFolderLabel: String? = null,
     val selectedMicKey: String = MicrophoneOption.KEY_AUTO,
     val audioInputSource: AudioInputSource = AudioInputSource.MIC,
-    val hasCompletedUiTour: Boolean = false
+    val hasCompletedUiTour: Boolean = false,
+    val workflowMode: CaptureWorkflowMode = CaptureWorkflowMode.FIELD_ARU
 ) {
+    val effectiveContinuousNoGap: Boolean
+        get() = workflowMode == CaptureWorkflowMode.HANDHELD ||
+            continuousNoGap ||
+            acousticTrigger.isArmedBufferMode
+
+    val effectiveSchedule: RecordingSchedule
+        get() = if (workflowMode == CaptureWorkflowMode.HANDHELD) {
+            RecordingSchedule()
+        } else {
+            schedule
+        }
+
     val totalCycleSeconds: Int
-        get() = if (continuousNoGap) {
+        get() = if (effectiveContinuousNoGap) {
             recordingDurationSeconds
         } else {
             recordingDurationSeconds + intervalSeconds
@@ -99,6 +115,7 @@ class RecorderPreferencesRepository(private val context: Context) {
         val SUNRISE_END_MIN = intPreferencesKey("schedule_sunrise_end_min")
         val SUNSET_START_MIN = intPreferencesKey("schedule_sunset_start_min")
         val SUNSET_END_MIN = intPreferencesKey("schedule_sunset_end_min")
+        val SCHEDULE_START_EPOCH_MS = longPreferencesKey("schedule_start_epoch_ms")
 
         val BATTERY_PROTECTION_ENABLED = booleanPreferencesKey("battery_protection_enabled")
         val MIN_BATTERY_THRESHOLD_PERCENT = intPreferencesKey("min_battery_threshold_percent")
@@ -110,6 +127,8 @@ class RecorderPreferencesRepository(private val context: Context) {
         val TRIGGER_AMPLITUDE_DB = floatPreferencesKey("trigger_amplitude_db")
         val TRIGGER_PRE_RECORD_SECONDS = intPreferencesKey("trigger_pre_record_seconds")
         val TRIGGER_AUTO_STOP_SILENCE_MINUTES = intPreferencesKey("trigger_auto_stop_silence_minutes")
+        val TRIGGER_PRE_RECORD_ONLY = booleanPreferencesKey("trigger_pre_record_only")
+        val WORKFLOW_MODE = stringPreferencesKey("capture_workflow_mode")
 
         val GITHUB_UPDATE_REPO = stringPreferencesKey("github_update_repo")
         val UPDATE_CHECK_FREQUENCY = stringPreferencesKey("update_check_frequency")
@@ -120,6 +139,15 @@ class RecorderPreferencesRepository(private val context: Context) {
         val SELECTED_MIC_KEY = stringPreferencesKey("selected_mic_key")
         val AUDIO_INPUT_SOURCE = stringPreferencesKey("audio_input_source")
         val HAS_COMPLETED_UI_TOUR = booleanPreferencesKey("has_completed_ui_tour")
+
+        val CAL_STANDBY_MA = doublePreferencesKey("cal_standby_ma")
+        val CAL_STANDBY_MIN = doublePreferencesKey("cal_standby_min")
+        val CAL_BG_OFFSET_MA = doublePreferencesKey("cal_bg_offset_ma")
+        val CAL_BG_MIN = doublePreferencesKey("cal_bg_min")
+        val CAL_ACTIVE_OFFSET_MA = doublePreferencesKey("cal_active_offset_ma")
+        val CAL_ACTIVE_MIN = doublePreferencesKey("cal_active_min")
+        val CAL_CAPACITY_MAH = intPreferencesKey("cal_capacity_mah")
+        val CAL_LAST_CURRENT_MA = intPreferencesKey("cal_last_current_ma")
     }
 
     val settingsFlow: Flow<RecorderSettings> = context.recorderDataStore.data.map { prefs ->
@@ -170,7 +198,8 @@ class RecorderPreferencesRepository(private val context: Context) {
             sunsetStartMinuteOfDay = (prefs[Keys.SUNSET_START_MIN] ?: defaults.sunsetStartMinuteOfDay)
                 .mod(RecordingSchedule.MINUTES_PER_DAY),
             sunsetEndMinuteOfDay = (prefs[Keys.SUNSET_END_MIN] ?: defaults.sunsetEndMinuteOfDay)
-                .mod(RecordingSchedule.MINUTES_PER_DAY)
+                .mod(RecordingSchedule.MINUTES_PER_DAY),
+            scheduledStartEpochMs = prefs[Keys.SCHEDULE_START_EPOCH_MS]?.takeIf { it > 0L }
         )
 
         val batteryProtectionEnabled = prefs[Keys.BATTERY_PROTECTION_ENABLED] ?: true
@@ -196,10 +225,14 @@ class RecorderPreferencesRepository(private val context: Context) {
             preRecordSeconds = prefs[Keys.TRIGGER_PRE_RECORD_SECONDS]
                 ?: AcousticTriggerConfig.DEFAULT_PRE_RECORD_SECONDS,
             autoStopSilenceMinutes = prefs[Keys.TRIGGER_AUTO_STOP_SILENCE_MINUTES]
-                ?: AcousticTriggerConfig.DEFAULT_AUTO_STOP_SILENCE_MINUTES
+                ?: AcousticTriggerConfig.DEFAULT_AUTO_STOP_SILENCE_MINUTES,
+            preRecordOnly = prefs[Keys.TRIGGER_PRE_RECORD_ONLY] ?: false
         ).normalizedForSampleRate(resolvedQuality.sampleRateHz)
 
-        val effectiveContinuousNoGap = continuousNoGap || triggerConfig.enabled
+        val effectiveContinuousNoGap = continuousNoGap || triggerConfig.isArmedBufferMode
+        val workflowMode = prefs[Keys.WORKFLOW_MODE]?.let { name ->
+            CaptureWorkflowMode.entries.firstOrNull { it.name == name }
+        } ?: CaptureWorkflowMode.FIELD_ARU
 
         val githubUpdateRepo = context.getString(R.string.default_github_update_repo).trim()
         val updateCheckFrequency = UpdateCheckFrequency.THREE_DAYS
@@ -233,7 +266,8 @@ class RecorderPreferencesRepository(private val context: Context) {
             customRecordingsFolderLabel = customRecordingsFolderLabel,
             selectedMicKey = selectedMicKey,
             audioInputSource = audioInputSource,
-            hasCompletedUiTour = hasCompletedUiTour
+            hasCompletedUiTour = hasCompletedUiTour,
+            workflowMode = workflowMode
         )
     }
 
@@ -274,6 +308,12 @@ class RecorderPreferencesRepository(private val context: Context) {
             prefs[Keys.SUNRISE_END_MIN] = schedule.sunriseEndMinuteOfDay
             prefs[Keys.SUNSET_START_MIN] = schedule.sunsetStartMinuteOfDay
             prefs[Keys.SUNSET_END_MIN] = schedule.sunsetEndMinuteOfDay
+            val startEpoch = schedule.scheduledStartEpochMs
+            if (startEpoch != null && startEpoch > 0L) {
+                prefs[Keys.SCHEDULE_START_EPOCH_MS] = startEpoch
+            } else {
+                prefs.remove(Keys.SCHEDULE_START_EPOCH_MS)
+            }
         }
     }
 
@@ -327,15 +367,22 @@ class RecorderPreferencesRepository(private val context: Context) {
     suspend fun setAcousticTriggerConfig(config: AcousticTriggerConfig) {
         context.recorderDataStore.edit { prefs ->
             prefs[Keys.TRIGGER_ENABLED] = config.enabled
+            prefs[Keys.TRIGGER_PRE_RECORD_ONLY] = config.preRecordOnly
             prefs[Keys.TRIGGER_ENTIRE_FREQ_RANGE] = config.entireFrequencyRange
             prefs[Keys.TRIGGER_MIN_FREQ_HZ] = config.minFreqHz
             prefs[Keys.TRIGGER_MAX_FREQ_HZ] = config.maxFreqHz
             prefs[Keys.TRIGGER_AMPLITUDE_DB] = config.amplitudeThresholdDb
             prefs[Keys.TRIGGER_PRE_RECORD_SECONDS] = config.preRecordSeconds
             prefs[Keys.TRIGGER_AUTO_STOP_SILENCE_MINUTES] = config.autoStopSilenceMinutes
-            if (config.enabled) {
+            if (config.isArmedBufferMode) {
                 prefs[Keys.CONTINUOUS_NO_GAP] = true
             }
+        }
+    }
+
+    suspend fun setWorkflowMode(mode: CaptureWorkflowMode) {
+        context.recorderDataStore.edit { prefs ->
+            prefs[Keys.WORKFLOW_MODE] = mode.name
         }
     }
 
@@ -396,6 +443,32 @@ class RecorderPreferencesRepository(private val context: Context) {
     suspend fun setHasCompletedUiTour(completed: Boolean) {
         context.recorderDataStore.edit { prefs ->
             prefs[Keys.HAS_COMPLETED_UI_TOUR] = completed
+        }
+    }
+
+    val batteryCalibrationFlow: Flow<BatteryCalibrationProfile> = context.recorderDataStore.data.map { prefs ->
+        BatteryCalibrationProfile(
+            calibratedStandbyMa = prefs[Keys.CAL_STANDBY_MA],
+            standbyObservedMinutes = prefs[Keys.CAL_STANDBY_MIN] ?: 0.0,
+            calibratedBackgroundOffsetMa = prefs[Keys.CAL_BG_OFFSET_MA],
+            backgroundObservedMinutes = prefs[Keys.CAL_BG_MIN] ?: 0.0,
+            calibratedActiveOffsetMa = prefs[Keys.CAL_ACTIVE_OFFSET_MA],
+            activeObservedMinutes = prefs[Keys.CAL_ACTIVE_MIN] ?: 0.0,
+            learnedCapacityMah = prefs[Keys.CAL_CAPACITY_MAH],
+            lastMeasuredCurrentMa = prefs[Keys.CAL_LAST_CURRENT_MA]
+        )
+    }
+
+    suspend fun saveBatteryCalibration(profile: BatteryCalibrationProfile) {
+        context.recorderDataStore.edit { prefs ->
+            profile.calibratedStandbyMa?.let { prefs[Keys.CAL_STANDBY_MA] = it }
+            prefs[Keys.CAL_STANDBY_MIN] = profile.standbyObservedMinutes
+            profile.calibratedBackgroundOffsetMa?.let { prefs[Keys.CAL_BG_OFFSET_MA] = it }
+            prefs[Keys.CAL_BG_MIN] = profile.backgroundObservedMinutes
+            profile.calibratedActiveOffsetMa?.let { prefs[Keys.CAL_ACTIVE_OFFSET_MA] = it }
+            prefs[Keys.CAL_ACTIVE_MIN] = profile.activeObservedMinutes
+            profile.learnedCapacityMah?.let { prefs[Keys.CAL_CAPACITY_MAH] = it }
+            profile.lastMeasuredCurrentMa?.let { prefs[Keys.CAL_LAST_CURRENT_MA] = it }
         }
     }
 }

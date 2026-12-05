@@ -53,6 +53,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -75,7 +76,10 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.R
 import com.example.audio.BatterySaverPolicy
+import com.example.audio.MicrophoneDescriptorHelper
 import com.example.audio.RecordingStatus
+import com.example.audio.openAirplaneModeSettings
+import com.example.ui.components.AirplaneModeTipOverlay
 import com.example.ui.components.AuthorNoteLeftDialog
 import com.example.ui.components.UpdateAvailableDialog
 import com.example.ui.screens.ArchiveScreen
@@ -110,6 +114,9 @@ fun WaveLoopAppShell(
     val uiTourState by viewModel.uiTourState.collectAsStateWithLifecycle()
 
     var showAuthorNoteDialog by rememberSaveable { mutableStateOf(false) }
+    var showAirplaneModeTip by remember { mutableStateOf(false) }
+    var airplaneTipKey by remember { mutableIntStateOf(0) }
+    var previousStatus by remember { mutableStateOf(recordingState.status) }
     val tourTargetRegistry = remember { TourTargetRegistry() }
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -125,9 +132,44 @@ fun WaveLoopAppShell(
         }
     }
 
+    LaunchedEffect(recordingState.status) {
+        val currentStatus = recordingState.status
+        val justStartedSession = previousStatus == RecordingStatus.IDLE &&
+            currentStatus != RecordingStatus.IDLE &&
+            currentStatus != RecordingStatus.PAUSED_LOW_BATTERY
+        previousStatus = currentStatus
+
+        if (currentStatus == RecordingStatus.IDLE) {
+            showAirplaneModeTip = false
+        } else if (justStartedSession && !uiTourState.isActive) {
+            val airplaneOn = viewModel.refreshAirplaneMode()
+            val selectedMic = audioCapabilities.availableMicrophones.firstOrNull {
+                it.stableKey == settings.selectedMicKey
+            }
+            val isBluetoothMic = selectedMic != null &&
+                MicrophoneDescriptorHelper.isBluetoothType(selectedMic.deviceType)
+            if (!airplaneOn && !isBluetoothMic) {
+                airplaneTipKey++
+                showAirplaneModeTip = true
+            }
+        }
+    }
+
+    var wasInArchive by remember { mutableStateOf(false) }
+    LaunchedEffect(currentRoute) {
+        if (currentRoute == ROUTE_ARCHIVE) {
+            wasInArchive = true
+        } else if (wasInArchive) {
+            wasInArchive = false
+            viewModel.releaseArchiveMemoryCache()
+        }
+    }
+
     fun navigateTo(route: String) {
         if (route == ROUTE_ARCHIVE) {
             viewModel.refreshRecordings()
+        } else if (currentRoute == ROUTE_ARCHIVE) {
+            viewModel.releaseArchiveMemoryCache()
         }
         navController.navigate(route) {
             popUpTo(navController.graph.findStartDestination().id) {
@@ -148,7 +190,8 @@ fun WaveLoopAppShell(
     val isBatterySaverDimmed = recordingState.batterySaverUiDimmed &&
         !uiTourState.isActive &&
         !showAuthorNoteDialog &&
-        !updateUiState.showUpdateDialog
+        !updateUiState.showUpdateDialog &&
+        !showAirplaneModeTip
 
     val lifecycleOwner = LocalLifecycleOwner.current
     val activity = remember(context) { context.findActivity() }
@@ -157,7 +200,13 @@ fun WaveLoopAppShell(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> isAppResumed = true
+                Lifecycle.Event.ON_RESUME -> {
+                    isAppResumed = true
+                    viewModel.refreshBatteryTelemetry()
+                    if (viewModel.refreshAirplaneMode()) {
+                        showAirplaneModeTip = false
+                    }
+                }
                 Lifecycle.Event.ON_PAUSE -> isAppResumed = false
                 else -> Unit
             }
@@ -336,6 +385,7 @@ fun WaveLoopAppShell(
                                 onGpsTagModeChanged = viewModel::setGpsTagMode,
                                 onLowCutFilterChanged = viewModel::setLowCutFilterHz,
                                 onAcousticTriggerChanged = viewModel::setAcousticTriggerConfig,
+                                onWorkflowModeChanged = viewModel::setWorkflowMode,
                                 onShowMessage = viewModel::showMessage,
                                 onScheduleChanged = viewModel::setSchedule,
                                 onBatteryProtectionChanged = viewModel::setBatteryProtectionEnabled,
@@ -479,6 +529,19 @@ fun WaveLoopAppShell(
                 }
             }
         }
+
+        AirplaneModeTipOverlay(
+            visible = showAirplaneModeTip,
+            tipKey = airplaneTipKey,
+            recordingState = recordingState,
+            settings = settings,
+            onOpenAirplaneSettings = {
+                if (!openAirplaneModeSettings(context)) {
+                    viewModel.showMessage("Could not open Airplane Mode settings.")
+                }
+            },
+            onDismiss = { showAirplaneModeTip = false }
+        )
 
         SpotlightTourOverlay(
             tourState = uiTourState,

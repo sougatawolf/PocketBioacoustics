@@ -30,7 +30,6 @@ import androidx.compose.material3.RangeSlider
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -45,6 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.audio.AcousticTriggerConfig
+import com.example.audio.CaptureTriggerMode
 import com.example.audio.RecordingState
 import com.example.audio.RecordingStatus
 import com.example.audio.SpectrogramZoomMath
@@ -73,8 +73,14 @@ fun AcousticTriggerCard(
 ) {
     val nyquistHz = (sampleRateHz / 2).coerceAtLeast(1000)
     val norm = config.normalizedForSampleRate(sampleRateHz)
-    val isArmed = status == RecordingStatus.ARMED_TRIGGER
-    val isTriggeredRec = status == RecordingStatus.RECORDING && norm.enabled
+    val effectiveMode = norm.effectiveMode
+    val isPreRecOnly = effectiveMode == CaptureTriggerMode.PRE_RECORD_ONLY
+    val isTriggerMode = effectiveMode == CaptureTriggerMode.ACOUSTIC_TRIGGER
+    val isArmedPreRec = status == RecordingStatus.ARMED_PRE_RECORD
+    val isArmedTrigger = status == RecordingStatus.ARMED_TRIGGER
+    val isArmed = isArmedPreRec || isArmedTrigger
+    val isTriggeredRec = status == RecordingStatus.RECORDING && isTriggerMode
+    val isCapturingPreRec = status == RecordingStatus.RECORDING && isPreRecOnly
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -82,7 +88,7 @@ fun AcousticTriggerCard(
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(
             width = 1.dp,
-            color = if (norm.enabled) {
+            color = if (norm.isArmedBufferMode) {
                 MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f)
             } else {
                 MaterialTheme.colorScheme.outlineVariant
@@ -95,23 +101,14 @@ fun AcousticTriggerCard(
                 .padding(horizontal = 18.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Header row + Master Switch
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable {
-                        onConfigChanged(norm.copy(enabled = !norm.enabled))
-                    },
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
+            // Header + 3-Way Selector (Off | Pre-Rec Only | Trigger)
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             imageVector = Icons.Rounded.Sensors,
                             contentDescription = null,
-                            tint = if (norm.enabled) {
+                            tint = if (norm.isArmedBufferMode) {
                                 MaterialTheme.colorScheme.tertiary
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
@@ -120,20 +117,21 @@ fun AcousticTriggerCard(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Acoustic Trigger & Pre-Rec",
+                            text = "Trigger & Pre-Rec",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                     }
-                    Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = if (norm.enabled) {
-                            norm.summaryLabel(sampleRateHz)
-                        } else {
-                            "Monitors mic in background & records when target band crosses threshold"
+                        text = when (effectiveMode) {
+                            CaptureTriggerMode.OFF ->
+                                "Choose Pre-Rec Only to buffer audio before manual capture, or Trigger for auto-detection"
+                            CaptureTriggerMode.PRE_RECORD_ONLY,
+                            CaptureTriggerMode.ACOUSTIC_TRIGGER ->
+                                norm.summaryLabel(sampleRateHz)
                         },
                         style = MaterialTheme.typography.bodyMedium,
-                        color = if (norm.enabled) {
+                        color = if (norm.isArmedBufferMode) {
                             MaterialTheme.colorScheme.tertiary
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant
@@ -143,26 +141,41 @@ fun AcousticTriggerCard(
                     )
                 }
 
-                Spacer(modifier = Modifier.width(10.dp))
-
-                Switch(
-                    checked = norm.enabled,
-                    onCheckedChange = { checked ->
-                        onConfigChanged(norm.copy(enabled = checked))
-                    },
-                    modifier = Modifier.testTag("trigger_enable_switch")
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CaptureTriggerMode.entries.forEach { mode ->
+                        val tag = when (mode) {
+                            CaptureTriggerMode.OFF -> "trigger_mode_off"
+                            CaptureTriggerMode.PRE_RECORD_ONLY -> "trigger_mode_prerec_only"
+                            CaptureTriggerMode.ACOUSTIC_TRIGGER -> "trigger_mode_trigger"
+                        }
+                        TriggerModeChip(
+                            label = mode.label,
+                            selected = effectiveMode == mode,
+                            onClick = {
+                                onConfigChanged(
+                                    norm.withMode(mode).normalizedForSampleRate(sampleRateHz)
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag(tag)
+                        )
+                    }
+                }
             }
 
-            AnimatedVisibility(visible = norm.enabled) {
+            AnimatedVisibility(visible = norm.isArmedBufferMode) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    // Live Band Energy vs Threshold Meter + Status Strip
+                    // Live Buffer / Band Energy Status Strip
                     val bandLabel = norm.bandSummaryLabel(sampleRateHz)
                     val isAboveThreshold = liveBandLevelDb >= norm.amplitudeThresholdDb
-                    val meterActive = isArmed || isTriggeredRec
+                    val meterActive = isArmed || isTriggeredRec || isCapturingPreRec
 
                     Surface(
                         shape = RoundedCornerShape(14.dp),
@@ -171,7 +184,7 @@ fun AcousticTriggerCard(
                             1.dp,
                             if (isArmed) {
                                 MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f)
-                            } else if (isTriggeredRec) {
+                            } else if (isTriggeredRec || isCapturingPreRec) {
                                 MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
                             } else {
                                 MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
@@ -192,29 +205,44 @@ fun AcousticTriggerCard(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                val statusLine = when {
-                                    isArmed -> {
-                                        if (norm.preRecordSeconds > 0) {
-                                            String.format(
-                                                Locale.US,
-                                                "ARMED • Pre-rec %.1f / %ds buffered",
-                                                preRecordBufferedMs / 1000.0,
-                                                norm.preRecordSeconds
-                                            )
-                                        } else {
-                                            "ARMED • Listening ($bandLabel)"
-                                        }
+                                val statusLine = if (isPreRecOnly) {
+                                    when {
+                                        isArmedPreRec -> String.format(
+                                            Locale.US,
+                                            "ARMED • Pre-rec %.1f / %ds ready",
+                                            preRecordBufferedMs / 1000.0,
+                                            norm.preRecordSeconds
+                                        )
+                                        isCapturingPreRec ->
+                                            "CAPTURING • Saving pre-rec + live audio"
+                                        else ->
+                                            "READY • Press Record to buffer ${norm.preRecordSeconds}s, tap Capture to save"
                                     }
-                                    isTriggeredRec ->
-                                        "ACTIVE • Auto-stop in ${Formatters.formatDurationHms(autoStopRemainingMs)} if quiet"
-                                    else ->
-                                        "READY • Press Record to arm background listener"
+                                } else {
+                                    when {
+                                        isArmedTrigger -> {
+                                            if (norm.preRecordSeconds > 0) {
+                                                String.format(
+                                                    Locale.US,
+                                                    "ARMED • Pre-rec %.1f / %ds buffered",
+                                                    preRecordBufferedMs / 1000.0,
+                                                    norm.preRecordSeconds
+                                                )
+                                            } else {
+                                                "ARMED • Listening ($bandLabel)"
+                                            }
+                                        }
+                                        isTriggeredRec ->
+                                            "ACTIVE • Auto-stop in ${Formatters.formatDurationHms(autoStopRemainingMs)} if quiet"
+                                        else ->
+                                            "READY • Press Record to arm background listener"
+                                    }
                                 }
                                 Text(
                                     text = statusLine,
                                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                                     color = when {
-                                        isTriggeredRec -> MaterialTheme.colorScheme.primary
+                                        isTriggeredRec || isCapturingPreRec -> MaterialTheme.colorScheme.primary
                                         isArmed -> MaterialTheme.colorScheme.tertiary
                                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                                     },
@@ -224,14 +252,27 @@ fun AcousticTriggerCard(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = if (meterActive) {
+                                    text = if (isPreRecOnly) {
+                                        if (isArmedPreRec) {
+                                            String.format(
+                                                Locale.US,
+                                                "%.1f / %ds",
+                                                preRecordBufferedMs / 1000.0,
+                                                norm.preRecordSeconds
+                                            )
+                                        } else {
+                                            "${norm.preRecordSeconds}s RING"
+                                        }
+                                    } else if (meterActive) {
                                         String.format(Locale.US, "%.1f dB", liveBandLevelDb)
                                     } else {
                                         "≥ ${norm.amplitudeThresholdDb.roundToInt()} dB"
                                     },
                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                    color = if (meterActive && isAboveThreshold) {
+                                    color = if (!isPreRecOnly && meterActive && isAboveThreshold) {
                                         MaterialTheme.colorScheme.primary
+                                    } else if (isPreRecOnly && isArmedPreRec) {
+                                        MaterialTheme.colorScheme.tertiary
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant
                                     }
@@ -240,6 +281,9 @@ fun AcousticTriggerCard(
 
                             val trackCol = MaterialTheme.colorScheme.surfaceContainerHighest
                             val fillCol = when {
+                                isPreRecOnly && isCapturingPreRec -> MaterialTheme.colorScheme.primary
+                                isPreRecOnly && isArmedPreRec -> MaterialTheme.colorScheme.tertiary
+                                isPreRecOnly -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
                                 meterActive && isAboveThreshold -> MaterialTheme.colorScheme.primary
                                 meterActive -> MaterialTheme.colorScheme.tertiary
                                 else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
@@ -261,33 +305,50 @@ fun AcousticTriggerCard(
                                     cornerRadius = corner
                                 )
 
-                                val levelFrac = if (meterActive) {
-                                    ((liveBandLevelDb - RecordingState.MIN_DB) /
-                                        (0f - RecordingState.MIN_DB)).coerceIn(0.02f, 1f)
+                                if (isPreRecOnly) {
+                                    val bufFrac = when {
+                                        isCapturingPreRec -> 1f
+                                        isArmedPreRec && norm.preRecordSeconds > 0 ->
+                                            (preRecordBufferedMs.toFloat() / (norm.preRecordSeconds * 1000f))
+                                                .coerceIn(0.03f, 1f)
+                                        else -> 0.03f
+                                    }
+                                    drawRoundRect(
+                                        color = fillCol,
+                                        topLeft = Offset.Zero,
+                                        size = Size(w * bufFrac, h),
+                                        cornerRadius = corner
+                                    )
                                 } else {
-                                    0.02f
-                                }
-                                drawRoundRect(
-                                    color = fillCol,
-                                    topLeft = Offset.Zero,
-                                    size = Size(w * levelFrac, h),
-                                    cornerRadius = corner
-                                )
+                                    val levelFrac = if (meterActive) {
+                                        ((liveBandLevelDb - RecordingState.MIN_DB) /
+                                            (0f - RecordingState.MIN_DB)).coerceIn(0.02f, 1f)
+                                    } else {
+                                        0.02f
+                                    }
+                                    drawRoundRect(
+                                        color = fillCol,
+                                        topLeft = Offset.Zero,
+                                        size = Size(w * levelFrac, h),
+                                        cornerRadius = corner
+                                    )
 
-                                val threshFrac = ((norm.amplitudeThresholdDb - RecordingState.MIN_DB) /
-                                    (0f - RecordingState.MIN_DB)).coerceIn(0f, 1f)
-                                val threshX = (w * threshFrac).coerceIn(2.dp.toPx(), w - 2.dp.toPx())
-                                drawLine(
-                                    color = threshLineCol,
-                                    start = Offset(threshX, 0f),
-                                    end = Offset(threshX, h),
-                                    strokeWidth = 2.5.dp.toPx()
-                                )
+                                    val threshFrac = ((norm.amplitudeThresholdDb - RecordingState.MIN_DB) /
+                                        (0f - RecordingState.MIN_DB)).coerceIn(0f, 1f)
+                                    val threshX = (w * threshFrac).coerceIn(2.dp.toPx(), w - 2.dp.toPx())
+                                    drawLine(
+                                        color = threshLineCol,
+                                        start = Offset(threshX, 0f),
+                                        end = Offset(threshX, h),
+                                        strokeWidth = 2.5.dp.toPx()
+                                    )
+                                }
                             }
                         }
                     }
 
-                    // 1. Frequency Range Mode & Band Selector
+                    // 1. Frequency Range & 2. Amplitude Threshold (Acoustic Trigger only)
+                    if (isTriggerMode) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -554,6 +615,7 @@ fun AcousticTriggerCard(
                             }
                         }
                     }
+                    } // end isTriggerMode (Frequency Range + Amplitude Threshold)
 
                     // 3. Pre-Recording Lookback Buffer (RAM Ring Buffer)
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -583,11 +645,16 @@ fun AcousticTriggerCard(
                             )
                         }
 
+                        val preRecPresets = if (isPreRecOnly) {
+                            AcousticTriggerConfig.PRE_RECORD_ONLY_PRESETS
+                        } else {
+                            AcousticTriggerConfig.PRE_RECORD_PRESETS
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            AcousticTriggerConfig.PRE_RECORD_PRESETS.forEach { sec ->
+                            preRecPresets.forEach { sec ->
                                 TriggerModeChip(
                                     label = if (sec == 0) "Off" else "${sec}s",
                                     selected = norm.preRecordSeconds == sec,
@@ -602,7 +669,8 @@ fun AcousticTriggerCard(
                         }
                     }
 
-                    // 4. Auto-Stop Silence Timeout (1 min - 30 min)
+                    // 4. Auto-Stop Silence Timeout (Acoustic Trigger only)
+                    if (isTriggerMode) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -719,6 +787,7 @@ fun AcousticTriggerCard(
                             }
                         }
                     }
+                    } // end isTriggerMode (Auto-Stop Silence Timeout)
                 }
             }
         }

@@ -27,7 +27,7 @@ object BatterySaverPolicy {
     const val PROLONGED_CONTINUOUS_THRESHOLD_MS = 120_000L // 2 minutes
     const val TAP_TO_WAKE_DURATION_MS = 15_000L
 
-    const val NORMAL_UI_EMIT_INTERVAL_MS = 50L
+    const val NORMAL_UI_EMIT_INTERVAL_MS = 67L
     const val DIMMED_UI_EMIT_INTERVAL_MS = 1000L
     const val SCREEN_OFF_UI_EMIT_INTERVAL_MS = 2000L
 

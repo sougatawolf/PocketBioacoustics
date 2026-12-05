@@ -2,9 +2,23 @@ package com.example.audio
 
 import kotlin.math.roundToInt
 
+enum class CaptureWorkflowMode(
+    val label: String,
+    val shortLabel: String
+) {
+    HANDHELD("Handheld", "Handheld"),
+    FIELD_ARU("Field / Schedule (ARU)", "Field (ARU)")
+}
+
+enum class CaptureTriggerMode(val label: String) {
+    OFF("Off"),
+    PRE_RECORD_ONLY("Pre-Rec Only"),
+    ACOUSTIC_TRIGGER("Trigger")
+}
+
 /**
  * Configuration for background frequency & amplitude triggered recording with pre-recording buffer
- * and configurable silence auto-stop timeout (1..30 min).
+ * and configurable silence auto-stop timeout (1..30 min), as well as standalone Pre-Record Only mode.
  */
 data class AcousticTriggerConfig(
     val enabled: Boolean = false,
@@ -13,24 +27,54 @@ data class AcousticTriggerConfig(
     val maxFreqHz: Int = DEFAULT_MAX_FREQ_HZ,
     val amplitudeThresholdDb: Float = DEFAULT_THRESHOLD_DB,
     val preRecordSeconds: Int = DEFAULT_PRE_RECORD_SECONDS,
-    val autoStopSilenceMinutes: Int = DEFAULT_AUTO_STOP_SILENCE_MINUTES
+    val autoStopSilenceMinutes: Int = DEFAULT_AUTO_STOP_SILENCE_MINUTES,
+    val preRecordOnly: Boolean = false
 ) {
+    val effectiveMode: CaptureTriggerMode
+        get() = when {
+            enabled -> CaptureTriggerMode.ACOUSTIC_TRIGGER
+            preRecordOnly -> CaptureTriggerMode.PRE_RECORD_ONLY
+            else -> CaptureTriggerMode.OFF
+        }
+
+    val isArmedBufferMode: Boolean
+        get() = enabled || preRecordOnly
+
+    fun withMode(mode: CaptureTriggerMode): AcousticTriggerConfig {
+        return when (mode) {
+            CaptureTriggerMode.OFF -> copy(enabled = false, preRecordOnly = false)
+            CaptureTriggerMode.PRE_RECORD_ONLY -> copy(
+                enabled = false,
+                preRecordOnly = true,
+                preRecordSeconds = if (preRecordSeconds <= 0) {
+                    DEFAULT_PRE_RECORD_SECONDS
+                } else {
+                    preRecordSeconds.coerceIn(MIN_PRE_RECORD_ONLY_SECONDS, MAX_PRE_RECORD_SECONDS)
+                }
+            )
+            CaptureTriggerMode.ACOUSTIC_TRIGGER -> copy(enabled = true, preRecordOnly = false)
+        }
+    }
+
     fun normalizedForSampleRate(sampleRateHz: Int): AcousticTriggerConfig {
         val nyquist = (sampleRateHz / 2).coerceAtLeast(MIN_BAND_WIDTH_HZ + 100)
         val clampedLow = minFreqHz.coerceIn(0, nyquist - MIN_BAND_WIDTH_HZ)
         val clampedHigh = maxFreqHz.coerceIn(clampedLow + MIN_BAND_WIDTH_HZ, nyquist)
         val clampedDb = amplitudeThresholdDb.coerceIn(MIN_THRESHOLD_DB, MAX_THRESHOLD_DB)
-        val clampedPre = preRecordSeconds.coerceIn(0, MAX_PRE_RECORD_SECONDS)
+        val minPreSec = if (preRecordOnly && !enabled) MIN_PRE_RECORD_ONLY_SECONDS else 0
+        val clampedPre = preRecordSeconds.coerceIn(minPreSec, MAX_PRE_RECORD_SECONDS)
         val clampedSilence = autoStopSilenceMinutes.coerceIn(
             MIN_AUTO_STOP_SILENCE_MINUTES,
             MAX_AUTO_STOP_SILENCE_MINUTES
         )
+        val resolvedPreOnly = if (enabled) false else preRecordOnly
         return copy(
             minFreqHz = clampedLow,
             maxFreqHz = clampedHigh,
             amplitudeThresholdDb = clampedDb,
             preRecordSeconds = clampedPre,
-            autoStopSilenceMinutes = clampedSilence
+            autoStopSilenceMinutes = clampedSilence,
+            preRecordOnly = resolvedPreOnly
         )
     }
 
@@ -47,8 +91,17 @@ data class AcousticTriggerConfig(
     }
 
     fun summaryLabel(sampleRateHz: Int): String {
-        val pre = if (preRecordSeconds > 0) "${preRecordSeconds}s pre" else "No pre-rec"
-        return "${bandSummaryLabel(sampleRateHz)} • ≥${amplitudeThresholdDb.roundToInt()} dBFS • $pre • ${autoStopSilenceMinutes}m stop"
+        return when (effectiveMode) {
+            CaptureTriggerMode.OFF -> "Off"
+            CaptureTriggerMode.PRE_RECORD_ONLY -> {
+                val sec = preRecordSeconds.coerceAtLeast(MIN_PRE_RECORD_ONLY_SECONDS)
+                "Pre-Rec Only • ${sec}s lookback • Tap Capture to save"
+            }
+            CaptureTriggerMode.ACOUSTIC_TRIGGER -> {
+                val pre = if (preRecordSeconds > 0) "${preRecordSeconds}s pre" else "No pre-rec"
+                "${bandSummaryLabel(sampleRateHz)} • ≥${amplitudeThresholdDb.roundToInt()} dBFS • $pre • ${autoStopSilenceMinutes}m stop"
+            }
+        }
     }
 
     companion object {
@@ -61,6 +114,8 @@ data class AcousticTriggerConfig(
         const val DEFAULT_THRESHOLD_DB = -32f
 
         val PRE_RECORD_PRESETS = listOf(0, 2, 5, 10)
+        val PRE_RECORD_ONLY_PRESETS = listOf(2, 5, 10)
+        const val MIN_PRE_RECORD_ONLY_SECONDS = 2
         const val DEFAULT_PRE_RECORD_SECONDS = 5
         const val MAX_PRE_RECORD_SECONDS = 10
 
@@ -74,7 +129,8 @@ data class AcousticTriggerConfig(
 data class TriggerEvaluationResult(
     val bandLevelDb: Float,
     val isTriggered: Boolean,
-    val peakFreqInBandHz: Int
+    val peakFreqInBandHz: Int,
+    val tailSpectrum: SpectrumColumnResult? = null
 )
 
 object AcousticTriggerEvaluator {
@@ -82,7 +138,10 @@ object AcousticTriggerEvaluator {
         pcmBytes: ByteArray,
         lengthBytes: Int,
         sampleRateHz: Int,
-        config: AcousticTriggerConfig
+        config: AcousticTriggerConfig,
+        precomputedFullRmsDb: Float? = null,
+        scratch: SpectrogramScratch? = null,
+        captureTailSpectrum: Boolean = false
     ): TriggerEvaluationResult {
         val norm = config.normalizedForSampleRate(sampleRateHz)
         val measurement = SpectrogramAnalyzer.analyzeBandPeakDb(
@@ -91,12 +150,16 @@ object AcousticTriggerEvaluator {
             sampleRateHz = sampleRateHz,
             minFreqHz = norm.minFreqHz,
             maxFreqHz = norm.maxFreqHz,
-            entireBand = norm.entireFrequencyRange
+            entireBand = norm.entireFrequencyRange,
+            precomputedFullRmsDb = precomputedFullRmsDb,
+            scratch = scratch,
+            captureTailSpectrum = captureTailSpectrum
         )
         return TriggerEvaluationResult(
             bandLevelDb = measurement.levelDb,
             isTriggered = measurement.levelDb >= norm.amplitudeThresholdDb,
-            peakFreqInBandHz = measurement.peakFreqHz
+            peakFreqInBandHz = measurement.peakFreqHz,
+            tailSpectrum = measurement.tailSpectrum
         )
     }
 }

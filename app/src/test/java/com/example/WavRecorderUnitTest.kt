@@ -12,10 +12,15 @@ import com.example.audio.AudioInputSource
 import com.example.audio.AudioMetadataParser
 import com.example.audio.AudioQuality
 import com.example.audio.AudioSegmentWriterFactory
+import com.example.audio.BatteryCalibrationProfile
+import com.example.audio.BatteryDrainBucket
+import com.example.audio.BatteryDrainCalibrator
 import com.example.audio.BatteryPowerEstimator
 import com.example.audio.BatterySaverPolicy
 import com.example.audio.BatterySaverReason
 import com.example.audio.BatterySnapshot
+import com.example.audio.CaptureTriggerMode
+import com.example.audio.CaptureWorkflowMode
 import com.example.audio.FlacFileWriter
 import com.example.audio.FlacFormat
 import com.example.audio.GpsCoordinate
@@ -27,6 +32,7 @@ import com.example.audio.PcmRingBuffer
 import com.example.audio.RecordingFileFormat
 import com.example.audio.RecordingVisualizationExtractor
 import com.example.audio.SpectrogramAnalyzer
+import com.example.audio.SpectrogramScratch
 import com.example.audio.SpectrogramZoomMath
 import com.example.audio.StorageEstimator
 import com.example.audio.StorageHealth
@@ -1172,7 +1178,7 @@ class WavRecorderUnitTest {
         assertFalse(idleEval.shouldDimUi)
         assertEquals(BatterySaverReason.NONE, idleEval.reason)
 
-        // 2. Active recording with screen on under 2 minutes stays at full 20 Hz UI cadence
+        // 2. Active recording with screen on under 2 minutes stays at full 15 Hz UI cadence
         val shortEval = BatterySaverPolicy.evaluate(
             isSessionActive = true,
             isScreenOn = true,
@@ -1235,5 +1241,538 @@ class WavRecorderUnitTest {
         )
         assertTrue(pausedEval.isActive)
         assertFalse(pausedEval.shouldDimUi)
+    }
+
+    @Test
+    fun recordingSchedule_futureStartDateGatesWindowAndComputesCountdown() {
+        val nowCal = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 10, 10, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val futureStartCal = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 13, 10, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+
+        // 1. ALWAYS mode with future start date stays inactive until the exact timestamp
+        val alwaysFuture = RecordingSchedule(
+            mode = ScheduleMode.ALWAYS,
+            scheduledStartEpochMs = futureStartCal.timeInMillis
+        )
+        assertTrue(alwaysFuture.hasFutureStart(nowCal.timeInMillis))
+        assertFalse(alwaysFuture.isActiveAt(nowCal))
+        assertEquals(futureStartCal.timeInMillis, alwaysFuture.nextEffectiveStartEpochMs(nowCal))
+        assertEquals(3L * 24L * 3600_000L, alwaysFuture.millisUntilNextWindow(nowCal))
+        assertEquals("3d 00h", RecordingSchedule.formatCountdownCompact(alwaysFuture.millisUntilNextWindow(nowCal)))
+
+        val atTargetCal = Calendar.getInstance().apply {
+            timeInMillis = futureStartCal.timeInMillis
+        }
+        assertTrue(alwaysFuture.isActiveAt(atTargetCal))
+        assertEquals(0L, alwaysFuture.millisUntilNextWindow(atTargetCal))
+
+        // 2. DAY_ONLY mode (6 AM - 6 PM) with future start at 1:00 AM waits until 6:00 AM on that future date
+        val futureEarlyMorningCal = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 13, 1, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val expectedDayStartCal = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 13, 6, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val dayOnlyFuture = RecordingSchedule(
+            mode = ScheduleMode.DAY_ONLY,
+            dayStartMinuteOfDay = 6 * 60,
+            dayEndMinuteOfDay = 18 * 60,
+            scheduledStartEpochMs = futureEarlyMorningCal.timeInMillis
+        )
+        assertFalse(dayOnlyFuture.isActiveAt(nowCal))
+        assertEquals(expectedDayStartCal.timeInMillis, dayOnlyFuture.nextEffectiveStartEpochMs(nowCal))
+        assertEquals(6 * 60, dayOnlyFuture.nextWindowStartMinute(nowCal))
+        assertEquals("2d 20h", RecordingSchedule.formatCountdownCompact(dayOnlyFuture.millisUntilNextWindow(nowCal)))
+    }
+
+    @Test
+    fun batteryPowerEstimator_airplaneModeReducesDrainAndExtendsRuntime() {
+        val snapshot = BatterySnapshot(
+            levelPercent = 80,
+            isCharging = false,
+            chargeCounterMah = 3600 // 4500 mAh inferred
+        )
+        val radiosOnEstimate = BatteryPowerEstimator.estimate(
+            snapshot = snapshot,
+            protectionEnabled = true,
+            thresholdPercent = 15,
+            recordingDurationSeconds = 300,
+            intervalSeconds = 1800,
+            continuousNoGap = false,
+            sampleRateHz = AudioQuality.CD_44K.sampleRateHz,
+            schedule = RecordingSchedule(),
+            airplaneModeActive = false
+        )
+        val airplaneEstimate = BatteryPowerEstimator.estimate(
+            snapshot = snapshot,
+            protectionEnabled = true,
+            thresholdPercent = 15,
+            recordingDurationSeconds = 300,
+            intervalSeconds = 1800,
+            continuousNoGap = false,
+            sampleRateHz = AudioQuality.CD_44K.sampleRateHz,
+            schedule = RecordingSchedule(),
+            airplaneModeActive = true
+        )
+
+        assertFalse(radiosOnEstimate.airplaneModeActive)
+        assertEquals(0, radiosOnEstimate.airplaneModeSavedMa)
+        assertTrue(airplaneEstimate.airplaneModeActive)
+        assertEquals(
+            BatteryPowerEstimator.AIRPLANE_MODE_RADIO_SAVINGS_MA.toInt(),
+            airplaneEstimate.airplaneModeSavedMa
+        )
+        assertTrue(airplaneEstimate.estimatedAverageCurrentMa < radiosOnEstimate.estimatedAverageCurrentMa)
+        assertTrue(airplaneEstimate.estimatedDrainPercentPerHour < radiosOnEstimate.estimatedDrainPercentPerHour)
+        assertTrue(airplaneEstimate.estimatedMinutesRemaining > radiosOnEstimate.estimatedMinutesRemaining)
+    }
+
+    @Test
+    fun batteryDrainCalibrator_learnsStandbyBackgroundAndActiveSeparately() {
+        val calibrator = BatteryDrainCalibrator()
+        var t = 1_000_000L
+
+        // 1. Charging samples are ignored and never pollute learned drain
+        val chargingSnap = BatterySnapshot(
+            levelPercent = 60,
+            isCharging = true,
+            chargeCounterMah = 2700,
+            instantaneousCurrentMa = 900
+        )
+        var profile = calibrator.recordSample(
+            elapsedMs = t,
+            snapshot = chargingSnap,
+            bucket = BatteryDrainBucket.IDLE_BACKGROUND,
+            expectedModelMa = 26.0,
+            isAirplaneModeOn = false
+        )
+        t += 600_000L
+        profile = calibrator.recordSample(
+            elapsedMs = t,
+            snapshot = chargingSnap.copy(chargeCounterMah = 2850),
+            bucket = BatteryDrainBucket.IDLE_BACKGROUND,
+            expectedModelMa = 26.0,
+            isAirplaneModeOn = false
+        )
+        assertFalse(profile.hasAnyCalibration)
+
+        // 2. Learn STANDBY_WAIT drain (10 min losing 10 mAh => 60 mA measured standby)
+        calibrator.recordSample(
+            elapsedMs = t,
+            snapshot = BatterySnapshot(levelPercent = 80, isCharging = false, chargeCounterMah = 3600),
+            bucket = BatteryDrainBucket.STANDBY_WAIT,
+            expectedModelMa = 26.0,
+            isAirplaneModeOn = false
+        )
+        t += 600_000L // 10 minutes
+        profile = calibrator.recordSample(
+            elapsedMs = t,
+            snapshot = BatterySnapshot(levelPercent = 80, isCharging = false, chargeCounterMah = 3590),
+            bucket = BatteryDrainBucket.STANDBY_WAIT,
+            expectedModelMa = 26.0,
+            isAirplaneModeOn = false
+        )
+        assertTrue(profile.hasAnyCalibration)
+        assertEquals(10.0, profile.standbyObservedMinutes, 0.01)
+        assertNotNull(profile.calibratedStandbyMa)
+        assertTrue(profile.calibratedStandbyMa!! in 55.0..65.0)
+        assertEquals(0.0, profile.backgroundObservedMinutes, 0.001)
+        assertEquals(0.0, profile.activeObservedMinutes, 0.001)
+
+        // 3. Bucket change to IDLE_BACKGROUND re-anchors cleanly without cross-bucket distortion
+        calibrator.recordSample(
+            elapsedMs = t,
+            snapshot = BatterySnapshot(levelPercent = 80, isCharging = false, chargeCounterMah = 3590),
+            bucket = BatteryDrainBucket.IDLE_BACKGROUND,
+            expectedModelMa = 26.0,
+            isAirplaneModeOn = false
+        )
+        t += 300_000L // 5 minutes losing 5 mAh => 60 mA vs 26 mA expected => +34 mA background offset
+        profile = calibrator.recordSample(
+            elapsedMs = t,
+            snapshot = BatterySnapshot(levelPercent = 79, isCharging = false, chargeCounterMah = 3585),
+            bucket = BatteryDrainBucket.IDLE_BACKGROUND,
+            expectedModelMa = 26.0,
+            isAirplaneModeOn = false
+        )
+        assertEquals(5.0, profile.backgroundObservedMinutes, 0.01)
+        assertNotNull(profile.calibratedBackgroundOffsetMa)
+        assertTrue(profile.calibratedBackgroundOffsetMa!! in 25.0..40.0)
+
+        // 4. Active recording bucket learns active offset separately
+        calibrator.recordSample(
+            elapsedMs = t,
+            snapshot = BatterySnapshot(levelPercent = 79, isCharging = false, chargeCounterMah = 3585),
+            bucket = BatteryDrainBucket.ACTIVE_RECORDING,
+            expectedModelMa = 131.0,
+            isAirplaneModeOn = false
+        )
+        t += 300_000L // 5 minutes losing 15 mAh => 180 mA vs 131 mA expected => +49 mA active offset
+        profile = calibrator.recordSample(
+            elapsedMs = t,
+            snapshot = BatterySnapshot(levelPercent = 79, isCharging = false, chargeCounterMah = 3570),
+            bucket = BatteryDrainBucket.ACTIVE_RECORDING,
+            expectedModelMa = 131.0,
+            isAirplaneModeOn = false
+        )
+        assertEquals(5.0, profile.activeObservedMinutes, 0.01)
+        assertNotNull(profile.calibratedActiveOffsetMa)
+        assertTrue(profile.calibratedActiveOffsetMa!! in 40.0..58.0)
+
+        // 5. Airplane mode toggle re-anchors safely and normalizes back to radios-on equivalent
+        calibrator.recordSample(
+            elapsedMs = t,
+            snapshot = BatterySnapshot(levelPercent = 79, isCharging = false, chargeCounterMah = 3570),
+            bucket = BatteryDrainBucket.STANDBY_WAIT,
+            expectedModelMa = 8.0,
+            isAirplaneModeOn = true
+        )
+        t += 600_000L // 10 min losing 7 mAh => 42 mA measured + 18 mA norm = 60 mA standby
+        val afterAirplane = calibrator.recordSample(
+            elapsedMs = t,
+            snapshot = BatterySnapshot(levelPercent = 79, isCharging = false, chargeCounterMah = 3563),
+            bucket = BatteryDrainBucket.STANDBY_WAIT,
+            expectedModelMa = 8.0,
+            isAirplaneModeOn = true
+        )
+        assertEquals(20.0, afterAirplane.standbyObservedMinutes, 0.01)
+        assertTrue(afterAirplane.calibratedStandbyMa!! in 55.0..65.0)
+    }
+
+    @Test
+    fun batteryPowerEstimator_blendsCalibratedBackgroundAndStandbyDrain() {
+        val snapshot = BatterySnapshot(
+            levelPercent = 80,
+            isCharging = false,
+            chargeCounterMah = 3600 // 4500 mAh
+        )
+        val uncalibrated = BatteryPowerEstimator.estimate(
+            snapshot = snapshot,
+            protectionEnabled = true,
+            thresholdPercent = 15,
+            recordingDurationSeconds = 300,
+            intervalSeconds = 1800,
+            continuousNoGap = false,
+            sampleRateHz = AudioQuality.CD_44K.sampleRateHz,
+            schedule = RecordingSchedule(),
+            airplaneModeActive = false,
+            calibration = BatteryCalibrationProfile()
+        )
+        val defaultOverload = BatteryPowerEstimator.estimate(
+            snapshot = snapshot,
+            protectionEnabled = true,
+            thresholdPercent = 15,
+            recordingDurationSeconds = 300,
+            intervalSeconds = 1800,
+            continuousNoGap = false,
+            sampleRateHz = AudioQuality.CD_44K.sampleRateHz,
+            schedule = RecordingSchedule(),
+            airplaneModeActive = false
+        )
+        assertEquals(defaultOverload.estimatedMinutesRemaining, uncalibrated.estimatedMinutesRemaining)
+        assertEquals(defaultOverload.estimatedAverageCurrentMa, uncalibrated.estimatedAverageCurrentMa)
+
+        val heavyDeviceCalibration = BatteryCalibrationProfile(
+            calibratedStandbyMa = 58.0,
+            standbyObservedMinutes = 20.0,
+            calibratedBackgroundOffsetMa = 32.0,
+            backgroundObservedMinutes = 10.0,
+            calibratedActiveOffsetMa = 28.0,
+            activeObservedMinutes = 15.0,
+            learnedCapacityMah = 4500
+        )
+        val calibratedRadiosOn = BatteryPowerEstimator.estimate(
+            snapshot = snapshot,
+            protectionEnabled = true,
+            thresholdPercent = 15,
+            recordingDurationSeconds = 300,
+            intervalSeconds = 1800,
+            continuousNoGap = false,
+            sampleRateHz = AudioQuality.CD_44K.sampleRateHz,
+            schedule = RecordingSchedule(),
+            airplaneModeActive = false,
+            calibration = heavyDeviceCalibration
+        )
+        val calibratedAirplaneOn = BatteryPowerEstimator.estimate(
+            snapshot = snapshot,
+            protectionEnabled = true,
+            thresholdPercent = 15,
+            recordingDurationSeconds = 300,
+            intervalSeconds = 1800,
+            continuousNoGap = false,
+            sampleRateHz = AudioQuality.CD_44K.sampleRateHz,
+            schedule = RecordingSchedule(),
+            airplaneModeActive = true,
+            calibration = heavyDeviceCalibration
+        )
+
+        assertTrue(calibratedRadiosOn.estimatedAverageCurrentMa > uncalibrated.estimatedAverageCurrentMa + 15)
+        assertTrue(calibratedRadiosOn.estimatedDrainPercentPerHour > uncalibrated.estimatedDrainPercentPerHour)
+        assertTrue(calibratedRadiosOn.estimatedMinutesRemaining < uncalibrated.estimatedMinutesRemaining)
+        assertTrue(calibratedAirplaneOn.estimatedAverageCurrentMa < calibratedRadiosOn.estimatedAverageCurrentMa)
+        assertTrue(calibratedAirplaneOn.estimatedMinutesRemaining > calibratedRadiosOn.estimatedMinutesRemaining)
+    }
+
+    @Test
+    fun acousticTriggerConfig_handlesOffPreRecOnlyAndTriggerModes() {
+        val base = AcousticTriggerConfig(preRecordSeconds = 0)
+        assertEquals(CaptureTriggerMode.OFF, base.effectiveMode)
+        assertFalse(base.isArmedBufferMode)
+
+        // Switching to PRE_RECORD_ONLY clamps 0s lookback up to a usable pre-record buffer (>= 2s)
+        val preRecOnly = base.withMode(CaptureTriggerMode.PRE_RECORD_ONLY).normalizedForSampleRate(48000)
+        assertEquals(CaptureTriggerMode.PRE_RECORD_ONLY, preRecOnly.effectiveMode)
+        assertFalse(preRecOnly.enabled)
+        assertTrue(preRecOnly.preRecordOnly)
+        assertTrue(preRecOnly.isArmedBufferMode)
+        assertTrue(preRecOnly.preRecordSeconds >= AcousticTriggerConfig.MIN_PRE_RECORD_ONLY_SECONDS)
+
+        // Switching to ACOUSTIC_TRIGGER enables frequency/threshold trigger and clears preRecordOnly flag
+        val triggerMode = preRecOnly.withMode(CaptureTriggerMode.ACOUSTIC_TRIGGER).normalizedForSampleRate(48000)
+        assertEquals(CaptureTriggerMode.ACOUSTIC_TRIGGER, triggerMode.effectiveMode)
+        assertTrue(triggerMode.enabled)
+        assertFalse(triggerMode.preRecordOnly)
+        assertTrue(triggerMode.isArmedBufferMode)
+
+        // Switching back to OFF clears both flags
+        val offMode = triggerMode.withMode(CaptureTriggerMode.OFF)
+        assertEquals(CaptureTriggerMode.OFF, offMode.effectiveMode)
+        assertFalse(offMode.enabled)
+        assertFalse(offMode.preRecordOnly)
+        assertFalse(offMode.isArmedBufferMode)
+    }
+
+    @Test
+    fun recorderSettings_handheldModeBypassesIntervalAndScheduleWhilePreservingValues() {
+        val savedSchedule = RecordingSchedule(
+            mode = ScheduleMode.DAY_ONLY,
+            dayStartMinuteOfDay = 6 * 60,
+            dayEndMinuteOfDay = 18 * 60
+        )
+        val fieldSettings = RecorderSettings(
+            workflowMode = CaptureWorkflowMode.FIELD_ARU,
+            intervalSeconds = 1800,
+            recordingDurationSeconds = 300,
+            continuousNoGap = false,
+            schedule = savedSchedule
+        )
+        assertEquals("Field / Schedule (ARU)", CaptureWorkflowMode.FIELD_ARU.label)
+        assertFalse(fieldSettings.effectiveContinuousNoGap)
+        assertEquals(ScheduleMode.DAY_ONLY, fieldSettings.effectiveSchedule.mode)
+        assertEquals(2100, fieldSettings.totalCycleSeconds)
+
+        val handheldSettings = fieldSettings.copy(workflowMode = CaptureWorkflowMode.HANDHELD)
+        assertTrue(handheldSettings.effectiveContinuousNoGap)
+        assertEquals(ScheduleMode.ALWAYS, handheldSettings.effectiveSchedule.mode)
+        assertEquals(300, handheldSettings.totalCycleSeconds)
+        // Stored Field / ARU settings remain intact for switching back
+        assertEquals(1800, handheldSettings.intervalSeconds)
+        assertEquals(ScheduleMode.DAY_ONLY, handheldSettings.schedule.mode)
+
+        // Switching back restores exact Field / Schedule (ARU) settings
+        val restoredField = handheldSettings.copy(workflowMode = CaptureWorkflowMode.FIELD_ARU)
+        assertFalse(restoredField.effectiveContinuousNoGap)
+        assertEquals(ScheduleMode.DAY_ONLY, restoredField.effectiveSchedule.mode)
+        assertEquals(2100, restoredField.totalCycleSeconds)
+    }
+
+    @Test
+    fun uiTourCatalog_filtersIntervalAndScheduleInHandheldMode() {
+        val fieldSteps = UiTourCatalog.stepsForWorkflow(CaptureWorkflowMode.FIELD_ARU)
+        val handheldSteps = UiTourCatalog.stepsForWorkflow(CaptureWorkflowMode.HANDHELD)
+
+        assertEquals(UiTourCatalog.steps.size, fieldSteps.size)
+        assertTrue(fieldSteps.any { it.targetId == TourTargetId.STUDIO_INTERVAL })
+        assertTrue(fieldSteps.any { it.targetId == TourTargetId.STUDIO_SCHEDULE })
+
+        assertEquals(UiTourCatalog.steps.size - 2, handheldSteps.size)
+        assertFalse(handheldSteps.any { it.targetId == TourTargetId.STUDIO_INTERVAL })
+        assertFalse(handheldSteps.any { it.targetId == TourTargetId.STUDIO_SCHEDULE })
+        assertTrue(handheldSteps.any { it.targetId == TourTargetId.STUDIO_TRIGGER })
+    }
+
+    @Test
+    fun flacCrcLookupTables_matchBitwiseReferenceAndRoundTripPcm() {
+        fun referenceCrc8(data: ByteArray, length: Int): Int {
+            var crc = 0
+            for (i in 0 until length) {
+                crc = crc xor (data[i].toInt() and 0xFF)
+                for (b in 0 until 8) {
+                    crc = if ((crc and 0x80) != 0) ((crc shl 1) xor 0x07) and 0xFF else (crc shl 1) and 0xFF
+                }
+            }
+            return crc
+        }
+
+        fun referenceCrc16(data: ByteArray, length: Int): Int {
+            var crc = 0
+            for (i in 0 until length) {
+                crc = crc xor ((data[i].toInt() and 0xFF) shl 8)
+                for (b in 0 until 8) {
+                    crc = if ((crc and 0x8000) != 0) ((crc shl 1) xor 0x8005) and 0xFFFF else (crc shl 1) and 0xFFFF
+                }
+            }
+            return crc
+        }
+
+        val rng = java.util.Random(42L)
+        val payloads = listOf(
+            ByteArray(0),
+            ByteArray(1) { 0xFF.toByte() },
+            ByteArray(17) { it.toByte() },
+            ByteArray(513) { rng.nextInt(256).toByte() },
+            ByteArray(4096) { rng.nextInt(256).toByte() }
+        )
+        for (payload in payloads) {
+            assertEquals(referenceCrc8(payload, payload.size), FlacFormat.computeCrc8(payload, payload.size))
+            assertEquals(referenceCrc16(payload, payload.size), FlacFormat.computeCrc16(payload, payload.size))
+        }
+
+        // Verify FlacFileWriter (using LUT CRC + DirectByteBuffer + batched unary) round-trips losslessly
+        val flacFile = File(tempFolder.root, "lut_roundtrip.flac")
+        val quality = AudioQuality.CD_44K
+        val totalSamples = FlacFormat.BLOCK_SIZE * 2 + 373 // exercises full frames + partial last frame + Rice unary
+        val pcm = ByteArray(totalSamples * 2)
+        for (i in 0 until totalSamples) {
+            val s = ((kotlin.math.sin(2.0 * Math.PI * 1000.0 * i / quality.sampleRateHz) * 18000.0) +
+                (rng.nextInt(121) - 60)).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            pcm[i * 2] = (s and 0xFF).toByte()
+            pcm[i * 2 + 1] = ((s ushr 8) and 0xFF).toByte()
+        }
+
+        val writer = FlacFileWriter(flacFile, quality)
+        writer.writePcm(pcm, pcm.size)
+        writer.close()
+
+        val decoded = FlacFormat.decodeToLittleEndianPcm(flacFile)
+        assertNotNull(decoded)
+        assertEquals(pcm.size, decoded!!.pcmLittleEndian.size)
+        assertTrue(pcm.contentEquals(decoded.pcmLittleEndian))
+    }
+
+    @Test
+    fun spectrogramAnalyzer_scratchPrecomputedRmsAndTailSpectrumMatchUncached() {
+        val sampleRate = 48000
+        val totalSamples = 2048
+        val pcm = ByteArray(totalSamples * 2)
+        var sumSq = 0.0
+        for (i in 0 until totalSamples) {
+            val sampleFloat = 0.55 * kotlin.math.sin(2.0 * Math.PI * 3000.0 * i / sampleRate) +
+                0.15 * kotlin.math.sin(2.0 * Math.PI * 750.0 * i / sampleRate)
+            val s = (sampleFloat * 32767.0).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            val norm = s.toDouble() / 32768.0
+            sumSq += norm * norm
+            pcm[i * 2] = (s and 0xFF).toByte()
+            pcm[i * 2 + 1] = ((s ushr 8) and 0xFF).toByte()
+        }
+        val rmsDb = (20.0 * kotlin.math.log10(kotlin.math.sqrt(sumSq / totalSamples))).toFloat().coerceIn(-60f, 0f)
+
+        val scratch = SpectrogramScratch()
+        val uncachedChunk = SpectrogramAnalyzer.analyzePcmChunk(pcm, pcm.size, sampleRate)
+        val scratchChunk = SpectrogramAnalyzer.analyzePcmChunk(pcm, pcm.size, sampleRate, scratch = scratch)
+        assertEquals(uncachedChunk.peakFrequencyHz, scratchChunk.peakFrequencyHz)
+        assertEquals(uncachedChunk.bins.size, scratchChunk.bins.size)
+        for (i in uncachedChunk.bins.indices) {
+            assertEquals(uncachedChunk.bins[i], scratchChunk.bins[i], 1e-6f)
+        }
+
+        val bandBaseline = SpectrogramAnalyzer.analyzeBandPeakDb(
+            pcmBytes = pcm,
+            lengthBytes = pcm.size,
+            sampleRateHz = sampleRate,
+            minFreqHz = 2000,
+            maxFreqHz = 4500,
+            entireBand = false
+        )
+        val bandWithScratch = SpectrogramAnalyzer.analyzeBandPeakDb(
+            pcmBytes = pcm,
+            lengthBytes = pcm.size,
+            sampleRateHz = sampleRate,
+            minFreqHz = 2000,
+            maxFreqHz = 4500,
+            entireBand = false,
+            precomputedFullRmsDb = rmsDb,
+            scratch = scratch,
+            captureTailSpectrum = true
+        )
+        assertEquals(bandBaseline.levelDb, bandWithScratch.levelDb, 1e-5f)
+        assertEquals(bandBaseline.peakFreqHz, bandWithScratch.peakFreqHz)
+        val tail = requireNotNull(bandWithScratch.tailSpectrum)
+        assertEquals(uncachedChunk.peakFrequencyHz, tail.peakFrequencyHz)
+        for (i in uncachedChunk.bins.indices) {
+            assertEquals(uncachedChunk.bins[i], tail.bins[i], 1e-6f)
+        }
+
+        val fullBaseline = SpectrogramAnalyzer.analyzeBandPeakDb(
+            pcmBytes = pcm,
+            lengthBytes = pcm.size,
+            sampleRateHz = sampleRate,
+            minFreqHz = 0,
+            maxFreqHz = sampleRate / 2,
+            entireBand = true
+        )
+        val fullPrecomputed = SpectrogramAnalyzer.analyzeBandPeakDb(
+            pcmBytes = pcm,
+            lengthBytes = pcm.size,
+            sampleRateHz = sampleRate,
+            minFreqHz = 0,
+            maxFreqHz = sampleRate / 2,
+            entireBand = true,
+            precomputedFullRmsDb = rmsDb,
+            scratch = scratch,
+            captureTailSpectrum = true
+        )
+        assertEquals(fullBaseline.levelDb, fullPrecomputed.levelDb, 1e-5f)
+        assertEquals(fullBaseline.peakFreqHz, fullPrecomputed.peakFreqHz)
+        assertNotNull(fullPrecomputed.tailSpectrum)
+    }
+
+    @Test
+    fun visualizationExtractor_clearDecodedCacheReleasesMemoryAndReExtractsCleanly() {
+        RecordingVisualizationExtractor.clearDecodedCache()
+        assertFalse(RecordingVisualizationExtractor.hasCachedDecodedAudioForTest())
+
+        val flacFile = File(tempFolder.root, "cache_eviction.flac")
+        val quality = AudioQuality.CD_44K
+        val totalSamples = 4096
+        val pcm = ByteArray(totalSamples * 2)
+        for (i in 0 until totalSamples) {
+            val s = (kotlin.math.sin(2.0 * Math.PI * 1500.0 * i / quality.sampleRateHz) * 16000.0).toInt()
+            pcm[i * 2] = (s and 0xFF).toByte()
+            pcm[i * 2 + 1] = ((s ushr 8) and 0xFF).toByte()
+        }
+        val writer = FlacFileWriter(flacFile, quality)
+        writer.writePcm(pcm, pcm.size)
+        writer.close()
+
+        val first = RecordingVisualizationExtractor.extract(flacFile, waveformBarCount = 24, spectrogramColumnCount = 16)
+        assertNotNull(first)
+        assertTrue(RecordingVisualizationExtractor.hasCachedDecodedAudioForTest())
+
+        RecordingVisualizationExtractor.clearDecodedCache()
+        assertFalse(RecordingVisualizationExtractor.hasCachedDecodedAudioForTest())
+
+        val second = RecordingVisualizationExtractor.extract(flacFile, waveformBarCount = 24, spectrogramColumnCount = 16)
+        assertNotNull(second)
+        assertTrue(RecordingVisualizationExtractor.hasCachedDecodedAudioForTest())
+        assertEquals(first!!.peakFrequencyHz, second!!.peakFrequencyHz)
+        assertEquals(first.waveformAmplitudes, second.waveformAmplitudes)
+
+        RecordingVisualizationExtractor.clearDecodedCache()
+        assertFalse(RecordingVisualizationExtractor.hasCachedDecodedAudioForTest())
+    }
+
+    @Test
+    fun versionAndDisplayCadence_reflectV13OptimizationTargets() {
+        assertEquals(67L, BatterySaverPolicy.NORMAL_UI_EMIT_INTERVAL_MS)
+        assertEquals(4, BuildConfig.VERSION_CODE)
+        assertEquals("1.3", BuildConfig.VERSION_NAME)
     }
 }
