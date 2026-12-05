@@ -85,6 +85,16 @@ object Formatters {
         return String.format(Locale.US, "%.2f GB", gb)
     }
 
+    fun formatSampleRateKhz(sampleRateHz: Int): String {
+        if (sampleRateHz <= 0) return "--"
+        return when {
+            sampleRateHz % 1000 == 0 -> "${sampleRateHz / 1000} kHz"
+            sampleRateHz % 100 == 0 -> String.format(Locale.US, "%.1f kHz", sampleRateHz / 1000.0)
+            sampleRateHz % 10 == 0 -> String.format(Locale.US, "%.2f kHz", sampleRateHz / 1000.0)
+            else -> String.format(Locale.US, "%.3f kHz", sampleRateHz / 1000.0)
+        }
+    }
+
     fun formatDateTime(timestampMs: Long): String {
         val formatter = SimpleDateFormat("MMM d, HH:mm", Locale.getDefault())
         return formatter.format(Date(timestampMs))
@@ -132,14 +142,18 @@ object Formatters {
     }
 
     /**
-     * Piecewise slider mapping [0f..1f] <-> [30..3600] seconds for WAV Recording Duration (30s..60m).
+     * Piecewise slider mapping [0f..1f] <-> [minSeconds..3600] seconds for Recording Duration
+     * (30s..60m in Field ARU; 60s..60m in Handheld).
      */
-    fun durationSliderFractionToSeconds(fraction: Float): Int {
+    fun durationSliderFractionToSeconds(fraction: Float, minSeconds: Int = 30): Int {
+        val clampedMin = minSeconds.coerceIn(30, 3600)
         val f = fraction.coerceIn(0f, 1f)
         val raw = when {
             f <= 0.25f -> {
                 val t = f / 0.25f
-                30f + t * 90f
+                val start = clampedMin.toFloat()
+                val span = (120f - start).coerceAtLeast(15f)
+                start + t * span
             }
             f <= 0.55f -> {
                 val t = (f - 0.25f) / 0.30f
@@ -155,13 +169,16 @@ object Formatters {
             raw < 600f -> 30
             else -> 60
         }
-        return ((raw / step).roundToInt() * step).coerceIn(30, 3600)
+        return ((raw / step).roundToInt() * step).coerceIn(clampedMin, 3600)
     }
 
-    fun durationSecondsToSliderFraction(seconds: Int): Float {
-        val s = seconds.coerceIn(30, 3600).toFloat()
+    fun durationSecondsToSliderFraction(seconds: Int, minSeconds: Int = 30): Float {
+        val clampedMin = minSeconds.coerceIn(30, 3600)
+        val s = seconds.coerceIn(clampedMin, 3600).toFloat()
+        val start = clampedMin.toFloat()
+        val lowSpan = (120f - start).coerceAtLeast(15f)
         return when {
-            s <= 120f -> ((s - 30f) / 90f) * 0.25f
+            s <= 120f -> ((s - start) / lowSpan) * 0.25f
             s <= 600f -> 0.25f + ((s - 120f) / 480f) * 0.30f
             else -> 0.55f + ((s - 600f) / 3000f) * 0.45f
         }.coerceIn(0f, 1f)

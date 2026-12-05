@@ -28,8 +28,12 @@ import com.example.audio.GpsTagMode
 import com.example.audio.LowCutFilter
 import com.example.audio.MicrophoneDescriptorHelper
 import com.example.audio.MicrophoneOption
+import com.example.audio.ParsedAudioMetadata
 import com.example.audio.PcmRingBuffer
 import com.example.audio.RecordingFileFormat
+import com.example.audio.RecordingProvenance
+import com.example.audio.RecordingState
+import com.example.audio.RecordingStatus
 import com.example.audio.RecordingVisualizationExtractor
 import com.example.audio.SpectrogramAnalyzer
 import com.example.audio.SpectrogramScratch
@@ -41,10 +45,15 @@ import com.example.audio.TimeZoomMath
 import com.example.audio.VisualizerMode
 import com.example.audio.WavFileWriter
 import com.example.audio.WavHeader
+import com.example.data.AudioMediaPermissionHelper
 import com.example.data.RecorderSettings
 import com.example.data.RecordingSchedule
 import com.example.data.RecordingsFolderNaming
 import com.example.data.ScheduleMode
+import com.example.ui.screens.buildHandheldFragmentWarningText
+import com.example.ui.screens.isHandheldArmedStandby
+import com.example.ui.screens.isWideArchiveLayout
+import com.example.ui.screens.shouldShowStopBesidePause
 import com.example.ui.shouldShowAirplaneModeTipOnSessionStart
 import com.example.ui.tour.TourTargetId
 import com.example.ui.tour.TourTier
@@ -79,7 +88,9 @@ class WavRecorderUnitTest {
         writer.close()
 
         assertTrue(wavFile.exists())
-        assertEquals(44L + twoSecondsBytes.size.toLong(), wavFile.length())
+        val expectedLength = 44L + twoSecondsBytes.size.toLong() +
+            WavHeader.createPocketBioacousticsInfoChunk().size.toLong()
+        assertEquals(expectedLength, wavFile.length())
 
         val parsed = WavHeader.parse(wavFile)
         assertNotNull(parsed)
@@ -89,6 +100,7 @@ class WavRecorderUnitTest {
         assertEquals(16, parsed.bitsPerSample)
         assertEquals(twoSecondsBytes.size.toLong(), parsed.dataBytes)
         assertEquals(2000L, parsed.durationMs)
+        assertTrue(parsed.createdByApp)
     }
 
     @Test
@@ -1814,5 +1826,252 @@ class WavRecorderUnitTest {
                 isBluetoothMic = true
             )
         )
+    }
+
+    @Test
+    fun formatters_sampleRateKhzAndArchiveWideBreakpoint() {
+        assertEquals("8 kHz", Formatters.formatSampleRateKhz(8000))
+        assertEquals("11.025 kHz", Formatters.formatSampleRateKhz(11025))
+        assertEquals("12 kHz", Formatters.formatSampleRateKhz(12000))
+        assertEquals("16 kHz", Formatters.formatSampleRateKhz(16000))
+        assertEquals("22.05 kHz", Formatters.formatSampleRateKhz(22050))
+        assertEquals("44.1 kHz", Formatters.formatSampleRateKhz(44100))
+        assertEquals("48 kHz", Formatters.formatSampleRateKhz(48000))
+        assertEquals("96 kHz", Formatters.formatSampleRateKhz(96000))
+        assertEquals("192 kHz", Formatters.formatSampleRateKhz(192000))
+        assertEquals("320 kHz", Formatters.formatSampleRateKhz(320000))
+        assertEquals("--", Formatters.formatSampleRateKhz(0))
+
+        assertFalse(isWideArchiveLayout(360f))
+        assertFalse(isWideArchiveLayout(519.9f))
+        assertTrue(isWideArchiveLayout(520f))
+        assertTrue(isWideArchiveLayout(840f))
+    }
+
+    @Test
+    fun handheldArmedStandby_keepsCenterRecordButtonAndShowsStopBesidePause() {
+        val armedPreRecordHandheld = RecordingState(
+            status = RecordingStatus.ARMED_PRE_RECORD,
+            workflowMode = CaptureWorkflowMode.HANDHELD,
+            triggerConfig = AcousticTriggerConfig(preRecordOnly = true, preRecordSeconds = 5)
+        )
+        assertTrue(isHandheldArmedStandby(armedPreRecordHandheld))
+        assertTrue(shouldShowStopBesidePause(armedPreRecordHandheld))
+
+        val armedTriggerHandheld = RecordingState(
+            status = RecordingStatus.ARMED_TRIGGER,
+            workflowMode = CaptureWorkflowMode.HANDHELD,
+            triggerConfig = AcousticTriggerConfig(enabled = true, preRecordSeconds = 5)
+        )
+        assertTrue(isHandheldArmedStandby(armedTriggerHandheld))
+        assertTrue(shouldShowStopBesidePause(armedTriggerHandheld))
+
+        // Once actively recording with pre-record on, center transitions back while Stop beside Pause remains available
+        val activeRecordingHandheld = armedPreRecordHandheld.copy(status = RecordingStatus.RECORDING)
+        assertFalse(isHandheldArmedStandby(activeRecordingHandheld))
+        assertTrue(shouldShowStopBesidePause(activeRecordingHandheld))
+
+        // Standard Handheld recording without pre-record/trigger does not show duplicate Stop beside Pause
+        val plainRecordingHandheld = RecordingState(
+            status = RecordingStatus.RECORDING,
+            workflowMode = CaptureWorkflowMode.HANDHELD
+        )
+        assertFalse(isHandheldArmedStandby(plainRecordingHandheld))
+        assertFalse(shouldShowStopBesidePause(plainRecordingHandheld))
+
+        // Field / ARU standby keeps center Stop button rather than Handheld double-press mode
+        val armedFieldAru = armedPreRecordHandheld.copy(workflowMode = CaptureWorkflowMode.FIELD_ARU)
+        assertFalse(isHandheldArmedStandby(armedFieldAru))
+        assertFalse(shouldShowStopBesidePause(armedFieldAru))
+    }
+
+    @Test
+    fun handheldRecordingDuration_enforcesOneMinuteMinimumAndFragmentWarning() {
+        assertEquals(30, RecorderSettings.MIN_RECORDING_DURATION_SECONDS)
+        assertEquals(60, RecorderSettings.MIN_HANDHELD_RECORDING_DURATION_SECONDS)
+        assertEquals(60, RecorderSettings.minRecordingDurationSecondsFor(CaptureWorkflowMode.HANDHELD))
+        assertEquals(30, RecorderSettings.minRecordingDurationSecondsFor(CaptureWorkflowMode.FIELD_ARU))
+
+        // 30s setting clamps up to 60s (1 min) in Handheld while preserving 30s if returned to Field ARU
+        val thirtySecHandheld = RecorderSettings(
+            recordingDurationSeconds = 30,
+            workflowMode = CaptureWorkflowMode.HANDHELD
+        )
+        assertEquals(60, thirtySecHandheld.effectiveRecordingDurationSeconds)
+        assertEquals(60, thirtySecHandheld.totalCycleSeconds)
+        assertEquals(
+            30,
+            thirtySecHandheld.copy(workflowMode = CaptureWorkflowMode.FIELD_ARU).effectiveRecordingDurationSeconds
+        )
+
+        // Handheld slider mapping stays within [60..3600] with exact preset round-trips
+        assertEquals(60, Formatters.durationSliderFractionToSeconds(0f, minSeconds = 60))
+        assertEquals(3600, Formatters.durationSliderFractionToSeconds(1f, minSeconds = 60))
+        listOf(60, 120, 300, 900, 1800, 3600).forEach { seconds ->
+            val fraction = Formatters.durationSecondsToSliderFraction(seconds, minSeconds = 60)
+            val roundTrip = Formatters.durationSliderFractionToSeconds(fraction, minSeconds = 60)
+            assertEquals("Handheld slider round-trip failed for $seconds", seconds, roundTrip)
+        }
+
+        // Handheld fragment warning banner text clamps below 60s to 1 min and reflects selected fragment size
+        val minWarning = buildHandheldFragmentWarningText(30)
+        assertTrue(minWarning.contains("Minimum duration 1 min"))
+        assertTrue(minWarning.contains("1 min fragments"))
+        val fiveMinWarning = buildHandheldFragmentWarningText(300)
+        assertTrue(fiveMinWarning.contains("Minimum duration 1 min"))
+        assertTrue(fiveMinWarning.contains("5 min fragments"))
+    }
+
+    @Test
+    fun handheldRecordingDuration_defaultsToOffAndSupportsCustomToggle() {
+        val defaultSettings = RecorderSettings()
+        assertFalse(defaultSettings.handheldRecordingDurationEnabled)
+        assertTrue(defaultSettings.isRecordingDurationLimited)
+
+        val handheldDefault = defaultSettings.copy(workflowMode = CaptureWorkflowMode.HANDHELD)
+        assertFalse(handheldDefault.handheldRecordingDurationEnabled)
+        assertFalse(handheldDefault.isRecordingDurationLimited)
+
+        val handheldCustom = handheldDefault.copy(handheldRecordingDurationEnabled = true)
+        assertTrue(handheldCustom.isRecordingDurationLimited)
+
+        val unlimitedState = RecordingState(
+            status = RecordingStatus.RECORDING,
+            workflowMode = CaptureWorkflowMode.HANDHELD,
+            handheldRecordingDurationEnabled = false,
+            currentSegmentElapsedMs = 90_000L,
+            targetRecordingDurationSeconds = 300
+        )
+        assertFalse(unlimitedState.isRecordingDurationLimited)
+        assertEquals(0f, unlimitedState.segmentProgress, 0.0001f)
+        assertEquals(0L, unlimitedState.remainingSegmentMs)
+
+        val customState = unlimitedState.copy(handheldRecordingDurationEnabled = true)
+        assertTrue(customState.isRecordingDurationLimited)
+        assertEquals(0.3f, customState.segmentProgress, 0.0001f)
+        assertEquals(210_000L, customState.remainingSegmentMs)
+
+        val fieldAruState = unlimitedState.copy(workflowMode = CaptureWorkflowMode.FIELD_ARU)
+        assertTrue(fieldAruState.isRecordingDurationLimited)
+        assertEquals(0.3f, fieldAruState.segmentProgress, 0.0001f)
+    }
+
+    @Test
+    fun provenanceSignature_embedsAndDetectsAcrossAllFourFormatsAndLegacyPaths() {
+        val quality = AudioQuality(sampleRateHz = 48000)
+        val totalSamples = 2048
+        val pcm = ByteArray(totalSamples * 2)
+        for (i in 0 until totalSamples) {
+            val s = (kotlin.math.sin(2.0 * Math.PI * 1800.0 * i / quality.sampleRateHz) * 14000.0)
+                .toInt()
+                .toShort()
+            pcm[i * 2] = (s.toInt() and 0xFF).toByte()
+            pcm[i * 2 + 1] = ((s.toInt() ushr 8) and 0xFF).toByte()
+        }
+
+        // Rename files away from timestamp pattern so detection relies purely on embedded container metadata
+        RecordingFileFormat.entries.forEach { format ->
+            val taggedFile = File(tempFolder.root, "custom_renamed_bird.${format.extension}")
+            AudioSegmentWriterFactory.create(taggedFile, quality, format).use { w ->
+                w.writePcm(pcm, pcm.size)
+            }
+            val parsed = AudioMetadataParser.parse(taggedFile)
+            assertNotNull("Expected metadata for ${format.name}", parsed)
+            parsed!!
+            assertEquals(format, parsed.format)
+            assertEquals(48000, parsed.sampleRateHz)
+            assertTrue("Expected createdByApp=true for ${format.name}", parsed.createdByApp)
+            assertTrue(
+                RecordingsFolderNaming.isCreatedByPocketBioacoustics(
+                    meta = parsed,
+                    baseName = "custom_renamed_bird",
+                    folderOrRelativePath = "ExternalDownloads"
+                )
+            )
+            // Verify visualizer still decodes tagged files cleanly across all 4 formats
+            val viz = RecordingVisualizationExtractor.extract(taggedFile, waveformBarCount = 24, spectrogramColumnCount = 16)
+            assertNotNull("Expected visualization for tagged ${format.name}", viz)
+        }
+
+        // Synthetic raw WAV without PocketBioacoustics INFO chunk -> createdByApp=false
+        val rawWavFile = File(tempFolder.root, "external_mic_capture.wav")
+        rawWavFile.outputStream().use { out ->
+            out.write(
+                WavHeader.createHeader(
+                    sampleRateHz = 48000,
+                    channels = 1,
+                    bitsPerSample = 16,
+                    dataBytes = pcm.size.toLong()
+                )
+            )
+            out.write(pcm)
+        }
+        val rawMeta = AudioMetadataParser.parse(rawWavFile)
+        assertNotNull(rawMeta)
+        assertFalse(rawMeta!!.createdByApp)
+        assertFalse(
+            RecordingsFolderNaming.isCreatedByPocketBioacoustics(
+                meta = rawMeta,
+                baseName = "external_mic_capture",
+                folderOrRelativePath = "FieldSurvey/Day1"
+            )
+        )
+
+        // Legacy timestamp filename OR PocketBioacoustics folder still matches older pre-signature recordings
+        assertTrue(RecordingProvenance.isLegacyTimestampFileName("20261205_053015"))
+        assertTrue(RecordingProvenance.isLegacyTimestampFileName("20261205_053015_2"))
+        assertFalse(RecordingProvenance.isLegacyTimestampFileName("dawn_chorus_01"))
+
+        assertTrue(RecordingsFolderNaming.isPocketBioacousticsPath("Recordings/PocketBioacoustics/Sub"))
+        assertTrue(RecordingsFolderNaming.isPocketBioacousticsPath("Music/WaveLoop"))
+        assertFalse(RecordingsFolderNaming.isPocketBioacousticsPath("FieldSurvey/Birds"))
+
+        val untaggedMeta = ParsedAudioMetadata(
+            format = RecordingFileFormat.WAV,
+            sampleRateHz = 48000,
+            channels = 1,
+            bitsPerSample = 16,
+            durationMs = 1000L,
+            createdByApp = false
+        )
+        assertTrue(
+            RecordingsFolderNaming.isCreatedByPocketBioacoustics(
+                meta = untaggedMeta,
+                baseName = "20261205_053015",
+                folderOrRelativePath = "SomeFolder"
+            )
+        )
+        assertTrue(
+            RecordingsFolderNaming.isCreatedByPocketBioacoustics(
+                meta = untaggedMeta,
+                baseName = "renamed_clip",
+                folderOrRelativePath = "Recordings/PocketBioacoustics/Night1"
+            )
+        )
+    }
+
+    @Test
+    fun audioMediaPermissionHelper_mapsRequiredPermissionAcrossAndroidApiLevels() {
+        assertEquals(
+            android.Manifest.permission.READ_MEDIA_AUDIO,
+            AudioMediaPermissionHelper.requiredPermission(sdkInt = 35)
+        )
+        assertEquals(
+            android.Manifest.permission.READ_MEDIA_AUDIO,
+            AudioMediaPermissionHelper.requiredPermission(sdkInt = 33)
+        )
+        assertEquals(
+            android.Manifest.permission.READ_EXTERNAL_STORAGE,
+            AudioMediaPermissionHelper.requiredPermission(sdkInt = 32)
+        )
+        assertEquals(
+            android.Manifest.permission.READ_EXTERNAL_STORAGE,
+            AudioMediaPermissionHelper.requiredPermission(sdkInt = 29)
+        )
+        assertEquals(
+            android.Manifest.permission.READ_EXTERNAL_STORAGE,
+            AudioMediaPermissionHelper.requiredPermission(sdkInt = 23)
+        )
+        assertEquals(null, AudioMediaPermissionHelper.requiredPermission(sdkInt = 22))
     }
 }

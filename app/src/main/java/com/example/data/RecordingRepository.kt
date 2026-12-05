@@ -1,8 +1,10 @@
 package com.example.data
 
+import android.app.RecoverableSecurityException
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.IntentSender
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -24,6 +26,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -35,6 +38,22 @@ data class PublishedSegmentResult(
     val fallbackNotice: String? = null
 )
 
+data class RecordingScanSummary(
+    val totalFiles: Int = 0,
+    val pocketBioacousticsFiles: Int = 0,
+    val subfolderCount: Int = 0,
+    val isCustomFolder: Boolean = false
+)
+
+sealed class RecordingMutationResult {
+    data object Success : RecordingMutationResult()
+    data object Failed : RecordingMutationResult()
+    data class RecoverableConsentRequired(
+        val intentSender: IntentSender,
+        val systemCompletedAction: Boolean = false
+    ) : RecordingMutationResult()
+}
+
 class RecordingRepository(private val context: Context) {
 
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -42,6 +61,9 @@ class RecordingRepository(private val context: Context) {
 
     private val _recordings = MutableStateFlow<List<RecordingFile>>(emptyList())
     val recordings: StateFlow<List<RecordingFile>> = _recordings.asStateFlow()
+
+    private val _lastScanSummary = MutableStateFlow<RecordingScanSummary?>(null)
+    val lastScanSummary: StateFlow<RecordingScanSummary?> = _lastScanSummary.asStateFlow()
 
     @Volatile
     private var customTreeUriString: String? = null
@@ -371,74 +393,186 @@ class RecordingRepository(private val context: Context) {
         return null
     }
 
-    suspend fun refresh(activeRecordingPath: String? = null) {
-        val list = withContext(Dispatchers.IO) {
+    suspend fun refresh(activeRecordingPath: String? = null): RecordingScanSummary {
+        val (list, summary) = withContext(Dispatchers.IO) {
             publishMutex.withLock {
                 val gpsTags = synchronized(gpsLock) { readGpsMapLocked() }
                 val activeInspectFiles = HashSet<String>()
                 val items = ArrayList<RecordingFile>()
+                val discoveredSubfolders = HashSet<String>()
 
                 val treeUri = customTreeUriString?.let { runCatching { Uri.parse(it) }.getOrNull() }
                 if (treeUri != null) {
-                    items.addAll(loadFromSafTree(treeUri, gpsTags, activeInspectFiles))
+                    items.addAll(
+                        loadFromSafTree(
+                            treeUri = treeUri,
+                            gpsTags = gpsTags,
+                            activeInspectFiles = activeInspectFiles,
+                            discoveredSubfolders = discoveredSubfolders
+                        )
+                    )
                 } else {
+                    val seenMediaSignature = HashSet<String>()
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        items.addAll(loadFromMediaStore(gpsTags, activeInspectFiles))
-                    }
-                    val localDirs = legacyWaveLoopDirectories()
-                    val seenLocalPaths = HashSet<String>()
-                    for (dir in localDirs) {
-                        val files = dir.listFiles { file ->
-                            file.isFile &&
-                                file.extension.lowercase() in RecordingFileFormat.SUPPORTED_EXTENSIONS &&
-                                file.absolutePath != activeRecordingPath &&
-                                file.length() > 42L
-                        } ?: continue
-                        for (file in files) {
-                            if (!seenLocalPaths.add(file.absolutePath)) continue
-                            val meta = AudioMetadataParser.parse(file) ?: continue
-                            val gps = gpsTags[file.name]
-                            items.add(
-                                RecordingFile(
-                                    path = file.absolutePath,
-                                    file = file,
-                                    displayName = file.nameWithoutExtension,
-                                    createdAtMs = file.lastModified(),
-                                    durationMs = meta.durationMs,
-                                    sizeBytes = file.length(),
-                                    sampleRateHz = meta.sampleRateHz,
-                                    channels = meta.channels,
-                                    bitsPerSample = meta.bitsPerSample,
-                                    format = meta.format,
-                                    latitude = gps?.latitude,
-                                    longitude = gps?.longitude,
-                                    gpsAccuracyMeters = gps?.accuracyMeters,
-                                    contentUri = null,
-                                    isSafDocument = false,
-                                    fileExtension = file.extension.ifEmpty { meta.format.extension }
-                                )
-                            )
+                        val mediaItems = loadFromMediaStore(
+                            gpsTags = gpsTags,
+                            activeInspectFiles = activeInspectFiles,
+                            discoveredSubfolders = discoveredSubfolders
+                        )
+                        for (item in mediaItems) {
+                            items.add(item)
+                            seenMediaSignature.add("${item.fileNameWithExtension.lowercase(Locale.US)}|${item.sizeBytes}")
                         }
+                    }
+
+                    val localDirs = ArrayList<File>(legacyWaveLoopDirectories())
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+                        AudioMediaPermissionHelper.hasAudioReadPermission(context)
+                    ) {
+                        localDirs.addAll(publicPocketBioacousticsDirectories())
+                    }
+
+                    val seenLocalPaths = HashSet<String>()
+                    for (rootDir in localDirs.distinctBy { it.absolutePath }) {
+                        scanLocalDirectoryRecursive(
+                            rootDir = rootDir,
+                            activeRecordingPath = activeRecordingPath,
+                            gpsTags = gpsTags,
+                            seenLocalPaths = seenLocalPaths,
+                            seenMediaSignature = seenMediaSignature,
+                            discoveredSubfolders = discoveredSubfolders,
+                            outItems = items
+                        )
                     }
                 }
 
                 pruneInspectCache(activeInspectFiles)
-                items.sortedByDescending { it.createdAtMs }
+                val sorted = items.sortedByDescending { it.createdAtMs }
+                val scanSummary = RecordingScanSummary(
+                    totalFiles = sorted.size,
+                    pocketBioacousticsFiles = sorted.count { it.createdByPocketBioacoustics },
+                    subfolderCount = discoveredSubfolders.size,
+                    isCustomFolder = treeUri != null
+                )
+                sorted to scanSummary
             }
         }
         _recordings.value = list
+        _lastScanSummary.value = summary
+        return summary
+    }
+
+    @Suppress("DEPRECATION")
+    private fun publicPocketBioacousticsDirectories(): List<File> {
+        val dirs = ArrayList<File>(2)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_RECORDINGS)
+            }.getOrNull()?.let { recDir ->
+                val sub = File(recDir, RecordingsFolderNaming.SUBFOLDER_NAME)
+                if (sub.exists() && sub.isDirectory) dirs.add(sub)
+            }
+        }
+        runCatching {
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+        }.getOrNull()?.let { musicDir ->
+            val sub = File(musicDir, RecordingsFolderNaming.SUBFOLDER_NAME)
+            if (sub.exists() && sub.isDirectory) dirs.add(sub)
+        }
+        return dirs
+    }
+
+    private fun scanLocalDirectoryRecursive(
+        rootDir: File,
+        activeRecordingPath: String?,
+        gpsTags: Map<String, GpsCoordinate>,
+        seenLocalPaths: MutableSet<String>,
+        seenMediaSignature: MutableSet<String>,
+        discoveredSubfolders: MutableSet<String>,
+        outItems: MutableList<RecordingFile>
+    ) {
+        data class DirNode(val dir: File, val relativeSubfolder: String, val depth: Int)
+
+        val queue = ArrayDeque<DirNode>()
+        val visitedDirs = HashSet<String>()
+        queue.add(DirNode(rootDir, "", 0))
+        var scannedDirs = 0
+
+        while (queue.isNotEmpty() && scannedDirs < MAX_SCAN_DIRS && outItems.size < MAX_SCAN_FILES) {
+            val node = queue.removeFirst()
+            val canonical = runCatching { node.dir.canonicalPath }.getOrDefault(node.dir.absolutePath)
+            if (!visitedDirs.add(canonical)) continue
+            scannedDirs++
+
+            val children = node.dir.listFiles() ?: continue
+            for (entry in children) {
+                if (entry.isDirectory) {
+                    if (node.depth < MAX_SCAN_DEPTH && !entry.name.startsWith(".")) {
+                        val nextRel = if (node.relativeSubfolder.isEmpty()) {
+                            entry.name
+                        } else {
+                            "${node.relativeSubfolder}/${entry.name}"
+                        }
+                        discoveredSubfolders.add(nextRel)
+                        queue.add(DirNode(entry, nextRel, node.depth + 1))
+                    }
+                    continue
+                }
+
+                if (!entry.isFile) continue
+                if (entry.absolutePath == activeRecordingPath) continue
+                if (entry.length() <= 42L) continue
+                val ext = entry.extension.lowercase(Locale.US)
+                if (ext !in RecordingFileFormat.SUPPORTED_EXTENSIONS) continue
+                if (!seenLocalPaths.add(entry.absolutePath)) continue
+
+                val signature = "${entry.name.lowercase(Locale.US)}|${entry.length()}"
+                if (signature in seenMediaSignature) continue
+
+                val meta = AudioMetadataParser.parse(entry) ?: continue
+                val gps = gpsTags[entry.name]
+                val createdByApp = RecordingsFolderNaming.isCreatedByPocketBioacoustics(
+                    meta = meta,
+                    baseName = entry.nameWithoutExtension,
+                    folderOrRelativePath = entry.parentFile?.absolutePath
+                )
+                seenMediaSignature.add(signature)
+                outItems.add(
+                    RecordingFile(
+                        path = entry.absolutePath,
+                        file = entry,
+                        displayName = entry.nameWithoutExtension,
+                        createdAtMs = entry.lastModified(),
+                        durationMs = meta.durationMs,
+                        sizeBytes = entry.length(),
+                        sampleRateHz = meta.sampleRateHz,
+                        channels = meta.channels,
+                        bitsPerSample = meta.bitsPerSample,
+                        format = meta.format,
+                        latitude = gps?.latitude,
+                        longitude = gps?.longitude,
+                        gpsAccuracyMeters = gps?.accuracyMeters,
+                        contentUri = null,
+                        isSafDocument = false,
+                        fileExtension = entry.extension.ifEmpty { meta.format.extension },
+                        createdByPocketBioacoustics = createdByApp,
+                        relativeSubfolder = node.relativeSubfolder.ifBlank { null }
+                    )
+                )
+            }
+        }
     }
 
     private fun loadFromSafTree(
         treeUri: Uri,
         gpsTags: Map<String, GpsCoordinate>,
-        activeInspectFiles: MutableSet<String>
+        activeInspectFiles: MutableSet<String>,
+        discoveredSubfolders: MutableSet<String>
     ): List<RecordingFile> {
         val results = ArrayList<RecordingFile>()
         try {
             val resolver = context.contentResolver
-            val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
-            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId)
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
             val projection = arrayOf(
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME,
@@ -446,55 +580,97 @@ class RecordingRepository(private val context: Context) {
                 DocumentsContract.Document.COLUMN_SIZE,
                 DocumentsContract.Document.COLUMN_LAST_MODIFIED
             )
-            resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-                val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-                val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
 
-                while (cursor.moveToNext()) {
-                    val docId = if (idIdx >= 0) cursor.getString(idIdx) else null
-                    val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
-                    val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else null
-                    if (docId.isNullOrBlank() || name.isNullOrBlank()) continue
-                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
+            data class SafDirNode(val docId: String, val relativeSubfolder: String, val depth: Int)
 
-                    val ext = name.substringAfterLast('.', missingDelimiterValue = "").lowercase()
-                    if (ext !in RecordingFileFormat.SUPPORTED_EXTENSIONS) continue
+            val queue = ArrayDeque<SafDirNode>()
+            val visitedDocIds = HashSet<String>()
+            queue.add(SafDirNode(rootDocId, "", 0))
+            var scannedDirs = 0
 
-                    val sizeBytes = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
-                    if (sizeBytes in 1L..42L) continue
+            while (queue.isNotEmpty() && scannedDirs < MAX_SCAN_DIRS && results.size < MAX_SCAN_FILES) {
+                val node = queue.removeFirst()
+                if (!visitedDocIds.add(node.docId)) continue
+                scannedDirs++
 
-                    val modifiedMs = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
-                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                    val cached = ensureLocalInspectFile(docUri, name, sizeBytes, modifiedMs) ?: continue
-                    if (cached.length() <= 42L) continue
-                    val meta = AudioMetadataParser.parse(cached) ?: continue
-                    activeInspectFiles.add(cached.absolutePath)
+                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, node.docId)
+                try {
+                    resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                        val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                        val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                        val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                        val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                        val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
 
-                    val baseName = name.substringBeforeLast('.', missingDelimiterValue = name)
-                    val gps = gpsTags[name]
-                    results.add(
-                        RecordingFile(
-                            path = docUri.toString(),
-                            file = cached,
-                            displayName = baseName,
-                            createdAtMs = if (modifiedMs > 0L) modifiedMs else cached.lastModified(),
-                            durationMs = meta.durationMs,
-                            sizeBytes = if (sizeBytes > 0L) sizeBytes else cached.length(),
-                            sampleRateHz = meta.sampleRateHz,
-                            channels = meta.channels,
-                            bitsPerSample = meta.bitsPerSample,
-                            format = meta.format,
-                            latitude = gps?.latitude,
-                            longitude = gps?.longitude,
-                            gpsAccuracyMeters = gps?.accuracyMeters,
-                            contentUri = docUri,
-                            isSafDocument = true,
-                            fileExtension = ext.ifEmpty { meta.format.extension }
-                        )
-                    )
+                        while (cursor.moveToNext() && results.size < MAX_SCAN_FILES) {
+                            val docId = if (idIdx >= 0) cursor.getString(idIdx) else null
+                            val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                            val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else null
+                            if (docId.isNullOrBlank() || name.isNullOrBlank()) continue
+
+                            if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                                if (node.depth < MAX_SCAN_DEPTH && !name.startsWith(".")) {
+                                    val nextRel = if (node.relativeSubfolder.isEmpty()) {
+                                        name
+                                    } else {
+                                        "${node.relativeSubfolder}/$name"
+                                    }
+                                    discoveredSubfolders.add(nextRel)
+                                    queue.add(SafDirNode(docId, nextRel, node.depth + 1))
+                                }
+                                continue
+                            }
+
+                            val ext = name.substringAfterLast('.', missingDelimiterValue = "")
+                                .lowercase(Locale.US)
+                            if (ext !in RecordingFileFormat.SUPPORTED_EXTENSIONS) continue
+
+                            val sizeBytes = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
+                            if (sizeBytes in 1L..42L) continue
+
+                            val modifiedMs = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
+                            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                            val cached = ensureLocalInspectFile(docUri, name, sizeBytes, modifiedMs) ?: continue
+                            if (cached.length() <= 42L) continue
+                            val meta = AudioMetadataParser.parse(cached) ?: continue
+                            activeInspectFiles.add(cached.absolutePath)
+
+                            val baseName = name.substringBeforeLast('.', missingDelimiterValue = name)
+                            val folderContext = buildString {
+                                customFolderLabel?.let { append(it).append('/') }
+                                if (node.relativeSubfolder.isNotEmpty()) append(node.relativeSubfolder)
+                            }
+                            val createdByApp = RecordingsFolderNaming.isCreatedByPocketBioacoustics(
+                                meta = meta,
+                                baseName = baseName,
+                                folderOrRelativePath = folderContext
+                            )
+                            val gps = gpsTags[name]
+                            results.add(
+                                RecordingFile(
+                                    path = docUri.toString(),
+                                    file = cached,
+                                    displayName = baseName,
+                                    createdAtMs = if (modifiedMs > 0L) modifiedMs else cached.lastModified(),
+                                    durationMs = meta.durationMs,
+                                    sizeBytes = if (sizeBytes > 0L) sizeBytes else cached.length(),
+                                    sampleRateHz = meta.sampleRateHz,
+                                    channels = meta.channels,
+                                    bitsPerSample = meta.bitsPerSample,
+                                    format = meta.format,
+                                    latitude = gps?.latitude,
+                                    longitude = gps?.longitude,
+                                    gpsAccuracyMeters = gps?.accuracyMeters,
+                                    contentUri = docUri,
+                                    isSafDocument = true,
+                                    fileExtension = ext.ifEmpty { meta.format.extension },
+                                    createdByPocketBioacoustics = createdByApp,
+                                    relativeSubfolder = node.relativeSubfolder.ifBlank { null }
+                                )
+                            )
+                        }
+                    }
+                } catch (_: Exception) {
                 }
             }
         } catch (_: Exception) {
@@ -504,11 +680,12 @@ class RecordingRepository(private val context: Context) {
 
     private fun loadFromMediaStore(
         gpsTags: Map<String, GpsCoordinate>,
-        activeInspectFiles: MutableSet<String>
+        activeInspectFiles: MutableSet<String>,
+        discoveredSubfolders: MutableSet<String>
     ): List<RecordingFile> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return emptyList()
         val resolver = context.contentResolver
-        val relPath = defaultMediaRelativePath()
+        val candidateRelPaths = defaultSearchMediaRelativePaths()
         val seenUris = HashSet<String>()
         val results = ArrayList<RecordingFile>()
 
@@ -524,8 +701,10 @@ class RecordingRepository(private val context: Context) {
             MediaStore.MediaColumns.RELATIVE_PATH,
             MediaStore.MediaColumns.IS_PENDING
         )
-        val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? AND ${MediaStore.MediaColumns.IS_PENDING} = 0"
-        val selectionArgs = arrayOf("$relPath%")
+        val selection =
+            "(${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? OR ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?) " +
+                "AND ${MediaStore.MediaColumns.IS_PENDING} = 0"
+        val selectionArgs = arrayOf("${candidateRelPaths[0]}%", "${candidateRelPaths[1]}%")
 
         for (collection in collections) {
             try {
@@ -542,17 +721,27 @@ class RecordingRepository(private val context: Context) {
                     val modIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
                     val relIdx = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
 
-                    while (cursor.moveToNext()) {
+                    while (cursor.moveToNext() && results.size < MAX_SCAN_FILES) {
                         val id = if (idIdx >= 0) cursor.getLong(idIdx) else -1L
                         val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
                         if (id < 0L || name.isNullOrBlank()) continue
 
-                        val rowRel = if (relIdx >= 0) cursor.getString(relIdx) else ""
-                        if (!rowRel.trimEnd('/').equals(relPath.trimEnd('/'), ignoreCase = true)) {
-                            continue
+                        val rowRel = (if (relIdx >= 0) cursor.getString(relIdx) else "").trimEnd('/')
+                        val matchedBase = candidateRelPaths.firstOrNull { cand ->
+                            val cleanCand = cand.trimEnd('/')
+                            rowRel.equals(cleanCand, ignoreCase = true) ||
+                                rowRel.startsWith("$cleanCand/", ignoreCase = true)
+                        } ?: continue
+
+                        val nestedSubfolder = rowRel
+                            .substring(matchedBase.trimEnd('/').length)
+                            .trim('/')
+                        if (nestedSubfolder.isNotEmpty()) {
+                            discoveredSubfolders.add(nestedSubfolder)
                         }
 
-                        val ext = name.substringAfterLast('.', missingDelimiterValue = "").lowercase()
+                        val ext = name.substringAfterLast('.', missingDelimiterValue = "")
+                            .lowercase(Locale.US)
                         if (ext !in RecordingFileFormat.SUPPORTED_EXTENSIONS) continue
 
                         val sizeBytes = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
@@ -572,6 +761,11 @@ class RecordingRepository(private val context: Context) {
                         activeInspectFiles.add(cached.absolutePath)
 
                         val baseName = name.substringBeforeLast('.', missingDelimiterValue = name)
+                        val createdByApp = RecordingsFolderNaming.isCreatedByPocketBioacoustics(
+                            meta = meta,
+                            baseName = baseName,
+                            folderOrRelativePath = rowRel
+                        )
                         val gps = gpsTags[name]
                         results.add(
                             RecordingFile(
@@ -590,7 +784,9 @@ class RecordingRepository(private val context: Context) {
                                 gpsAccuracyMeters = gps?.accuracyMeters,
                                 contentUri = itemUri,
                                 isSafDocument = false,
-                                fileExtension = ext.ifEmpty { meta.format.extension }
+                                fileExtension = ext.ifEmpty { meta.format.extension },
+                                createdByPocketBioacoustics = createdByApp,
+                                relativeSubfolder = nestedSubfolder.ifBlank { null }
                             )
                         )
                     }
@@ -652,81 +848,142 @@ class RecordingRepository(private val context: Context) {
     }
 
     suspend fun renameRecording(recording: RecordingFile, newName: String): Boolean {
+        return renameRecordingWithResult(recording, newName) is RecordingMutationResult.Success
+    }
+
+    suspend fun renameRecordingWithResult(
+        recording: RecordingFile,
+        newName: String
+    ): RecordingMutationResult {
         val ext = recording.fileExtension.ifEmpty { recording.format.extension }
         val sanitized = RecordingsFolderNaming.sanitizeRecordingBaseName(newName)
-        if (sanitized.isEmpty()) return false
+        if (sanitized.isEmpty()) return RecordingMutationResult.Failed
         val newFullName = "$sanitized.$ext"
         val oldFullName = recording.fileNameWithExtension
 
         return withContext(Dispatchers.IO) {
             val uri = recording.contentUri
-            val success = if (uri != null && recording.isSafDocument) {
-                try {
+            val result: RecordingMutationResult = if (uri != null && recording.isSafDocument) {
+                val ok = try {
                     DocumentsContract.renameDocument(context.contentResolver, uri, newFullName) != null
                 } catch (_: Exception) {
                     false
                 }
+                if (ok) RecordingMutationResult.Success else RecordingMutationResult.Failed
             } else if (uri != null) {
                 try {
                     val values = ContentValues().apply {
                         put(MediaStore.MediaColumns.DISPLAY_NAME, newFullName)
                     }
-                    context.contentResolver.update(uri, values, null, null) > 0
+                    val updated = context.contentResolver.update(uri, values, null, null) > 0
+                    if (updated) RecordingMutationResult.Success else RecordingMutationResult.Failed
+                } catch (sec: SecurityException) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        runCatching {
+                            MediaStore.createWriteRequest(context.contentResolver, listOf(uri)).intentSender
+                        }.getOrNull()?.let { sender ->
+                            return@withContext RecordingMutationResult.RecoverableConsentRequired(sender)
+                        }
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && sec is RecoverableSecurityException) {
+                        return@withContext RecordingMutationResult.RecoverableConsentRequired(
+                            sec.userAction.actionIntent.intentSender
+                        )
+                    }
+                    RecordingMutationResult.Failed
                 } catch (_: Exception) {
-                    false
+                    RecordingMutationResult.Failed
                 }
             } else {
                 val target = File(recording.file.parentFile, newFullName)
-                if (target.exists() && target.absolutePath != recording.file.absolutePath) {
+                val ok = if (target.exists() && target.absolutePath != recording.file.absolutePath) {
                     false
                 } else {
                     recording.file.renameTo(target)
                 }
+                if (ok) RecordingMutationResult.Success else RecordingMutationResult.Failed
             }
 
-            if (success) {
+            if (result is RecordingMutationResult.Success) {
                 migrateGpsTagName(oldFullName, newFullName)
                 refresh()
             }
-            success
+            result
         }
     }
 
     suspend fun deleteRecording(recording: RecordingFile): Boolean {
+        return deleteRecordingWithResult(recording) is RecordingMutationResult.Success
+    }
+
+    suspend fun deleteRecordingWithResult(recording: RecordingFile): RecordingMutationResult {
         return withContext(Dispatchers.IO) {
             val fileName = recording.fileNameWithExtension
             val uri = recording.contentUri
-            val deleted = if (uri != null && recording.isSafDocument) {
-                try {
+            val result: RecordingMutationResult = if (uri != null && recording.isSafDocument) {
+                val ok = try {
                     DocumentsContract.deleteDocument(context.contentResolver, uri)
                 } catch (_: Exception) {
                     false
                 }
+                if (ok) RecordingMutationResult.Success else RecordingMutationResult.Failed
             } else if (uri != null) {
                 try {
-                    context.contentResolver.delete(uri, null, null) > 0
+                    val deleted = context.contentResolver.delete(uri, null, null) > 0
+                    if (deleted) RecordingMutationResult.Success else RecordingMutationResult.Failed
+                } catch (sec: SecurityException) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        runCatching {
+                            MediaStore.createDeleteRequest(context.contentResolver, listOf(uri)).intentSender
+                        }.getOrNull()?.let { sender ->
+                            return@withContext RecordingMutationResult.RecoverableConsentRequired(
+                                intentSender = sender,
+                                systemCompletedAction = true
+                            )
+                        }
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && sec is RecoverableSecurityException) {
+                        return@withContext RecordingMutationResult.RecoverableConsentRequired(
+                            intentSender = sec.userAction.actionIntent.intentSender,
+                            systemCompletedAction = false
+                        )
+                    }
+                    RecordingMutationResult.Failed
                 } catch (_: Exception) {
-                    false
+                    RecordingMutationResult.Failed
                 }
             } else {
-                recording.file.delete()
+                val ok = recording.file.delete()
+                if (ok) RecordingMutationResult.Success else RecordingMutationResult.Failed
             }
 
-            if (deleted) {
-                if (uri != null && recording.file.parentFile?.absolutePath == inspectCacheDirectory().absolutePath) {
-                    runCatching { recording.file.delete() }
-                }
-                synchronized(gpsLock) {
-                    val root = readGpsIndexLocked()
-                    if (root.has(fileName)) {
-                        root.remove(fileName)
-                        writeGpsIndexLocked(root)
-                    }
-                }
-                refresh()
+            if (result is RecordingMutationResult.Success) {
+                cleanupDeletedMetadataAndRefresh(recording)
             }
-            deleted
+            result
         }
+    }
+
+    suspend fun finalizeExternalDelete(recording: RecordingFile) {
+        withContext(Dispatchers.IO) {
+            cleanupDeletedMetadataAndRefresh(recording)
+        }
+    }
+
+    private suspend fun cleanupDeletedMetadataAndRefresh(recording: RecordingFile) {
+        val fileName = recording.fileNameWithExtension
+        val uri = recording.contentUri
+        if (uri != null && recording.file.parentFile?.absolutePath == inspectCacheDirectory().absolutePath) {
+            runCatching { recording.file.delete() }
+        }
+        synchronized(gpsLock) {
+            val root = readGpsIndexLocked()
+            if (root.has(fileName)) {
+                root.remove(fileName)
+                writeGpsIndexLocked(root)
+            }
+        }
+        refresh()
     }
 
     suspend fun copyToUri(recording: RecordingFile, destinationUri: Uri): Boolean {
@@ -756,6 +1013,19 @@ class RecordingRepository(private val context: Context) {
         } else {
             "${Environment.DIRECTORY_MUSIC}/${RecordingsFolderNaming.SUBFOLDER_NAME}"
         }
+    }
+
+    private fun defaultSearchMediaRelativePaths(): List<String> {
+        return listOf(
+            "${Environment.DIRECTORY_RECORDINGS}/${RecordingsFolderNaming.SUBFOLDER_NAME}",
+            "${Environment.DIRECTORY_MUSIC}/${RecordingsFolderNaming.SUBFOLDER_NAME}"
+        )
+    }
+
+    private companion object {
+        const val MAX_SCAN_DEPTH = 6
+        const val MAX_SCAN_DIRS = 200
+        const val MAX_SCAN_FILES = 2000
     }
 
     private fun queryMediaStoreDisplayNames(relPath: String): Set<String> {

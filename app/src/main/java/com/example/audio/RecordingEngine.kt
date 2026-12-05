@@ -35,6 +35,7 @@ enum class RecordingStatus {
 data class RecordingState(
     val status: RecordingStatus = RecordingStatus.IDLE,
     val workflowMode: CaptureWorkflowMode = CaptureWorkflowMode.FIELD_ARU,
+    val handheldRecordingDurationEnabled: Boolean = false,
     val continuousNoGap: Boolean = false,
     val schedule: RecordingSchedule = RecordingSchedule(),
     val nextScheduleWindowStartMinute: Int? = null,
@@ -88,11 +89,15 @@ data class RecordingState(
             schedule
         }
 
+    val isRecordingDurationLimited: Boolean
+        get() = workflowMode != CaptureWorkflowMode.HANDHELD || handheldRecordingDurationEnabled
+
     val triggerAutoStopRemainingMs: Long
         get() = (triggerConfig.autoStopSilenceMinutes.toLong() * 60_000L - triggerSilenceElapsedMs)
             .coerceAtLeast(0L)
     val segmentProgress: Float
         get() {
+            if (!isRecordingDurationLimited) return 0f
             val targetMs = targetRecordingDurationSeconds.toLong() * 1000L
             return if (targetMs > 0L) {
                 (currentSegmentElapsedMs.toFloat() / targetMs.toFloat()).coerceIn(0f, 1f)
@@ -103,6 +108,7 @@ data class RecordingState(
 
     val remainingSegmentMs: Long
         get() {
+            if (!isRecordingDurationLimited) return 0L
             val targetMs = targetRecordingDurationSeconds.toLong() * 1000L
             return (targetMs - currentSegmentElapsedMs).coerceAtLeast(0L)
         }
@@ -167,6 +173,9 @@ class RecordingEngine(
 
     @Volatile
     private var liveWorkflowMode = CaptureWorkflowMode.FIELD_ARU
+
+    @Volatile
+    private var liveHandheldRecordingDurationEnabled = false
 
     @Volatile
     private var liveSchedule = RecordingSchedule()
@@ -290,6 +299,17 @@ class RecordingEngine(
             liveTriggerConfig.isArmedBufferMode
     }
 
+    private fun effectiveSessionRecordingDurationSeconds(): Int {
+        return RecorderSettings.clampRecordingDurationForWorkflow(
+            liveRecordingDurationSeconds,
+            liveWorkflowMode
+        )
+    }
+
+    private fun isSessionRecordingDurationLimited(): Boolean {
+        return liveWorkflowMode != CaptureWorkflowMode.HANDHELD || liveHandheldRecordingDurationEnabled
+    }
+
     private fun armedStatusFor(cfg: AcousticTriggerConfig): RecordingStatus {
         return if (cfg.enabled) {
             RecordingStatus.ARMED_TRIGGER
@@ -300,6 +320,7 @@ class RecordingEngine(
 
     fun syncIdleSettings(settings: RecorderSettings) {
         liveWorkflowMode = settings.workflowMode
+        liveHandheldRecordingDurationEnabled = settings.handheldRecordingDurationEnabled
         liveIntervalSeconds = settings.intervalSeconds
         liveRecordingDurationSeconds = settings.recordingDurationSeconds
         liveContinuousNoGap = settings.continuousNoGap
@@ -318,11 +339,12 @@ class RecordingEngine(
         if (_state.value.status == RecordingStatus.IDLE) {
             _state.value = _state.value.copy(
                 workflowMode = settings.workflowMode,
+                handheldRecordingDurationEnabled = settings.handheldRecordingDurationEnabled,
                 continuousNoGap = settings.continuousNoGap,
                 schedule = settings.schedule,
                 batteryProtectionEnabled = settings.batteryProtectionEnabled,
                 minBatteryThresholdPercent = settings.minBatteryThresholdPercent,
-                targetRecordingDurationSeconds = settings.recordingDurationSeconds,
+                targetRecordingDurationSeconds = settings.effectiveRecordingDurationSeconds,
                 targetIntervalSeconds = settings.intervalSeconds,
                 quality = settings.quality,
                 fileFormat = settings.fileFormat,
@@ -337,11 +359,12 @@ class RecordingEngine(
         } else {
             _state.value = _state.value.copy(
                 workflowMode = settings.workflowMode,
+                handheldRecordingDurationEnabled = settings.handheldRecordingDurationEnabled,
                 continuousNoGap = settings.continuousNoGap,
                 schedule = settings.schedule,
                 batteryProtectionEnabled = settings.batteryProtectionEnabled,
                 minBatteryThresholdPercent = settings.minBatteryThresholdPercent,
-                targetRecordingDurationSeconds = settings.recordingDurationSeconds,
+                targetRecordingDurationSeconds = settings.effectiveRecordingDurationSeconds,
                 targetIntervalSeconds = settings.intervalSeconds,
                 visualizerMode = settings.visualizerMode,
                 gpsTagMode = settings.gpsTagMode,
@@ -355,7 +378,20 @@ class RecordingEngine(
         if (_state.value.status != RecordingStatus.IDLE) return
         liveWorkflowMode = mode
         hasLiveOverrides = true
-        _state.value = _state.value.copy(workflowMode = mode)
+        _state.value = _state.value.copy(
+            workflowMode = mode,
+            handheldRecordingDurationEnabled = liveHandheldRecordingDurationEnabled,
+            targetRecordingDurationSeconds = effectiveSessionRecordingDurationSeconds()
+        )
+    }
+
+    fun updateHandheldRecordingDurationEnabledLive(enabled: Boolean) {
+        liveHandheldRecordingDurationEnabled = enabled
+        hasLiveOverrides = true
+        _state.value = _state.value.copy(
+            handheldRecordingDurationEnabled = enabled,
+            targetRecordingDurationSeconds = effectiveSessionRecordingDurationSeconds()
+        )
     }
 
     fun updateGpsTagModeLive(mode: GpsTagMode) {
@@ -409,10 +445,7 @@ class RecordingEngine(
     }
 
     fun updateRecordingDurationLive(seconds: Int) {
-        val clamped = seconds.coerceIn(
-            RecorderSettings.MIN_RECORDING_DURATION_SECONDS,
-            RecorderSettings.MAX_RECORDING_DURATION_SECONDS
-        )
+        val clamped = RecorderSettings.clampRecordingDurationForWorkflow(seconds, liveWorkflowMode)
         liveRecordingDurationSeconds = clamped
         hasLiveOverrides = true
         _state.value = _state.value.copy(targetRecordingDurationSeconds = clamped)
@@ -454,6 +487,7 @@ class RecordingEngine(
             if (captureRunning) return true
             if (!hasLiveOverrides) {
                 liveWorkflowMode = settings.workflowMode
+                liveHandheldRecordingDurationEnabled = settings.handheldRecordingDurationEnabled
                 liveIntervalSeconds = settings.intervalSeconds
                 liveRecordingDurationSeconds = settings.recordingDurationSeconds
                 liveContinuousNoGap = settings.continuousNoGap
@@ -526,6 +560,7 @@ class RecordingEngine(
                     else -> RecordingStatus.RECORDING
                 },
                 workflowMode = liveWorkflowMode,
+                handheldRecordingDurationEnabled = liveHandheldRecordingDurationEnabled,
                 continuousNoGap = liveContinuousNoGap,
                 schedule = liveSchedule,
                 batteryProtectionEnabled = liveBatteryProtectionEnabled,
@@ -542,7 +577,7 @@ class RecordingEngine(
                 },
                 segmentNumber = 1,
                 completedSegmentsInSession = 0,
-                targetRecordingDurationSeconds = liveRecordingDurationSeconds,
+                targetRecordingDurationSeconds = effectiveSessionRecordingDurationSeconds(),
                 targetIntervalSeconds = liveIntervalSeconds,
                 quality = sessionQuality,
                 fileFormat = sessionFormat,
@@ -1060,7 +1095,8 @@ class RecordingEngine(
                         currentSegmentElapsedMs = 0L,
                         totalSessionElapsedMs = (totalSessionPcmBytes * 1000L) / quality.bytesPerSecond,
                         nextCycleCountdownMs = 0L,
-                        targetRecordingDurationSeconds = liveRecordingDurationSeconds,
+                        targetRecordingDurationSeconds = effectiveSessionRecordingDurationSeconds(),
+                        handheldRecordingDurationEnabled = liveHandheldRecordingDurationEnabled,
                         targetIntervalSeconds = liveIntervalSeconds,
                         quality = quality,
                         currentFileName = null,
@@ -1118,7 +1154,8 @@ class RecordingEngine(
                         currentSegmentElapsedMs = 0L,
                         totalSessionElapsedMs = (totalSessionPcmBytes * 1000L) / quality.bytesPerSecond,
                         nextCycleCountdownMs = waitMs,
-                        targetRecordingDurationSeconds = liveRecordingDurationSeconds,
+                        targetRecordingDurationSeconds = effectiveSessionRecordingDurationSeconds(),
+                        handheldRecordingDurationEnabled = liveHandheldRecordingDurationEnabled,
                         targetIntervalSeconds = liveIntervalSeconds,
                         quality = quality,
                         currentFileName = null,
@@ -1174,10 +1211,8 @@ class RecordingEngine(
                 byteCount: Int,
                 armedModeActive: Boolean
             ): Boolean {
-                val clampedDurationSec = liveRecordingDurationSeconds.coerceIn(
-                    RecorderSettings.MIN_RECORDING_DURATION_SECONDS,
-                    RecorderSettings.MAX_RECORDING_DURATION_SECONDS
-                )
+                val durationLimited = isSessionRecordingDurationLimited()
+                val clampedDurationSec = effectiveSessionRecordingDurationSeconds()
                 val targetSegmentBytes = clampedDurationSec.toLong() * quality.bytesPerSecond
                 var offset = 0
                 var remaining = byteCount
@@ -1185,9 +1220,13 @@ class RecordingEngine(
                 while (remaining > 0 && captureRunning) {
                     val activeWriter = writer ?: break
                     val bytesWrittenSoFar = activeWriter.pcmBytesWritten
-                    val roomInSegment = (targetSegmentBytes - bytesWrittenSoFar).coerceAtLeast(0L)
+                    val roomInSegment = if (durationLimited) {
+                        (targetSegmentBytes - bytesWrittenSoFar).coerceAtLeast(0L)
+                    } else {
+                        remaining.toLong()
+                    }
 
-                    val durationReached = roomInSegment < frameAlign
+                    val durationReached = durationLimited && roomInSegment < frameAlign
                     val triggeredManualSplit = manualSplitRequested
 
                     if (triggeredManualSplit || durationReached) {
@@ -1245,7 +1284,8 @@ class RecordingEngine(
                                         currentSegmentElapsedMs = 0L,
                                         totalSessionElapsedMs = (totalSessionPcmBytes * 1000L) / quality.bytesPerSecond,
                                         nextCycleCountdownMs = waitRemaining,
-                                        targetRecordingDurationSeconds = liveRecordingDurationSeconds,
+                                        targetRecordingDurationSeconds = effectiveSessionRecordingDurationSeconds(),
+                                        handheldRecordingDurationEnabled = liveHandheldRecordingDurationEnabled,
                                         targetIntervalSeconds = liveIntervalSeconds,
                                         currentFileName = null,
                                         currentFileBytes = 0L,
@@ -1675,7 +1715,8 @@ class RecordingEngine(
                             currentSegmentElapsedMs = segElapsedMs,
                             totalSessionElapsedMs = totalElapsedMs,
                             nextCycleCountdownMs = 0L,
-                            targetRecordingDurationSeconds = liveRecordingDurationSeconds,
+                            targetRecordingDurationSeconds = effectiveSessionRecordingDurationSeconds(),
+                            handheldRecordingDurationEnabled = liveHandheldRecordingDurationEnabled,
                             targetIntervalSeconds = liveIntervalSeconds,
                             quality = quality,
                             fileFormat = fileFormat,
@@ -1769,11 +1810,12 @@ class RecordingEngine(
             _state.value = RecordingState(
                 status = RecordingStatus.IDLE,
                 workflowMode = liveWorkflowMode,
+                handheldRecordingDurationEnabled = liveHandheldRecordingDurationEnabled,
                 continuousNoGap = liveContinuousNoGap,
                 schedule = liveSchedule,
                 batteryProtectionEnabled = liveBatteryProtectionEnabled,
                 minBatteryThresholdPercent = liveMinBatteryThresholdPercent,
-                targetRecordingDurationSeconds = liveRecordingDurationSeconds,
+                targetRecordingDurationSeconds = effectiveSessionRecordingDurationSeconds(),
                 targetIntervalSeconds = liveIntervalSeconds,
                 quality = activeQuality,
                 fileFormat = activeFileFormat,

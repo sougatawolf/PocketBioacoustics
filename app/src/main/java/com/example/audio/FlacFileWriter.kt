@@ -13,6 +13,33 @@ object FlacFormat {
     const val HEADER_BYTES = 42 // "fLaC" (4) + block header (4) + STREAMINFO (34)
     const val BLOCK_SIZE = 4096
 
+    fun createPocketBioacousticsVorbisCommentBlock(): ByteArray {
+        val vendor = RecordingProvenance.SOFTWARE_SIGNATURE.toByteArray(Charsets.UTF_8)
+        val comment = "ENCODER=${RecordingProvenance.SOFTWARE_SIGNATURE}".toByteArray(Charsets.UTF_8)
+        val payloadLen = 4 + vendor.size + 4 + 4 + comment.size
+        val out = ByteArray(4 + payloadLen)
+        out[0] = 0x84.toByte() // isLast = true, type = 4 (VORBIS_COMMENT)
+        out[1] = ((payloadLen ushr 16) and 0xFF).toByte()
+        out[2] = ((payloadLen ushr 8) and 0xFF).toByte()
+        out[3] = (payloadLen and 0xFF).toByte()
+
+        var pos = 4
+        fun writeU32LE(v: Int) {
+            out[pos++] = (v and 0xFF).toByte()
+            out[pos++] = ((v ushr 8) and 0xFF).toByte()
+            out[pos++] = ((v ushr 16) and 0xFF).toByte()
+            out[pos++] = ((v ushr 24) and 0xFF).toByte()
+        }
+
+        writeU32LE(vendor.size)
+        System.arraycopy(vendor, 0, out, pos, vendor.size)
+        pos += vendor.size
+        writeU32LE(1)
+        writeU32LE(comment.size)
+        System.arraycopy(comment, 0, out, pos, comment.size)
+        return out
+    }
+
     fun parse(file: File): ParsedAudioMetadata? {
         if (!file.exists() || file.length() < HEADER_BYTES) return null
         return try {
@@ -40,13 +67,39 @@ object FlacFormat {
                 val totalSamples = packed and 0xFFFFFFFFFL
 
                 if (sampleRateHz <= 0 || channels <= 0 || bitsPerSample <= 0) return null
+
+                var createdByApp = false
+                var isLast = (header[4].toInt() and 0x80) != 0
+                val blockHdr = ByteArray(4)
+                while (!isLast && raf.filePointer + 4 <= raf.length()) {
+                    if (raf.read(blockHdr) != 4) break
+                    val b0 = blockHdr[0].toInt() and 0xFF
+                    isLast = (b0 and 0x80) != 0
+                    val type = b0 and 0x7F
+                    val len = ((blockHdr[1].toInt() and 0xFF) shl 16) or
+                        ((blockHdr[2].toInt() and 0xFF) shl 8) or
+                        (blockHdr[3].toInt() and 0xFF)
+                    val blockStart = raf.filePointer
+                    if (len < 0 || blockStart + len > raf.length()) break
+                    if (type == 4 && len in 1..65536) {
+                        val commentBytes = ByteArray(len)
+                        raf.readFully(commentBytes)
+                        if (RecordingProvenance.containsAppSignature(commentBytes)) {
+                            createdByApp = true
+                        }
+                    } else {
+                        raf.seek(blockStart + len)
+                    }
+                }
+
                 val durationMs = (totalSamples * 1000L) / sampleRateHz.toLong()
                 ParsedAudioMetadata(
                     format = RecordingFileFormat.FLAC,
                     sampleRateHz = sampleRateHz,
                     channels = channels,
                     bitsPerSample = bitsPerSample,
-                    durationMs = durationMs
+                    durationMs = durationMs,
+                    createdByApp = createdByApp
                 )
             }
         } catch (_: Exception) {
@@ -380,7 +433,7 @@ class FlacFileWriter(
         header[1] = 'L'.code.toByte()
         header[2] = 'a'.code.toByte()
         header[3] = 'C'.code.toByte()
-        header[4] = 0x80.toByte() // last metadata block = true, type = 0 (STREAMINFO)
+        header[4] = 0x00 // last metadata block = false (followed by VORBIS_COMMENT), type = 0 (STREAMINFO)
         header[5] = 0x00
         header[6] = 0x00
         header[7] = 34 // STREAMINFO payload length = 34 bytes
@@ -391,8 +444,10 @@ class FlacFileWriter(
         header[11] = (FlacFormat.BLOCK_SIZE and 0xFF).toByte()
         writeStreamInfoPacked(header, totalSamples = 0L)
 
+        val vorbisCommentBlock = FlacFormat.createPocketBioacousticsVorbisCommentBlock()
         bos.write(header)
-        bytesWrittenToFile = FlacFormat.HEADER_BYTES.toLong()
+        bos.write(vorbisCommentBlock)
+        bytesWrittenToFile = FlacFormat.HEADER_BYTES.toLong() + vorbisCommentBlock.size.toLong()
         outputStream = bos
     }
 

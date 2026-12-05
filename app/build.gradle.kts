@@ -16,7 +16,11 @@ android {
     applicationId = "com.aistudio.waveloop.k7m2xp"
     minSdk = 24
     targetSdk = 36
-    versionCode = 4
+    val baseVersionCode = 4
+    versionCode = System.getenv("CI_VERSION_CODE")
+      ?.toIntOrNull()
+      ?.coerceAtLeast(baseVersionCode)
+      ?: baseVersionCode
     versionName = "1.3"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

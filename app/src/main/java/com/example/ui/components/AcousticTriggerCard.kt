@@ -69,7 +69,8 @@ fun AcousticTriggerCard(
     targetRecordingDurationSeconds: Int,
     onConfigChanged: (AcousticTriggerConfig) -> Unit,
     modifier: Modifier = Modifier,
-    lowCutFilterHz: Int = 0
+    lowCutFilterHz: Int = 0,
+    isDurationLimited: Boolean = true
 ) {
     val nyquistHz = (sampleRateHz / 2).coerceAtLeast(1000)
     val norm = config.normalizedForSampleRate(sampleRateHz)
@@ -246,9 +247,10 @@ fun AcousticTriggerCard(
                                         isArmed -> MaterialTheme.colorScheme.tertiary
                                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                                     },
-                                    modifier = Modifier.weight(1f),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .autoScrollMarquee(),
+                                    maxLines = 1
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
@@ -690,9 +692,13 @@ fun AcousticTriggerCard(
                         }
 
                         Text(
-                            text = "Saves & re-arms after ${norm.autoStopSilenceMinutes} min below threshold. Events > ${
-                                Formatters.formatDurationShort(targetRecordingDurationSeconds)
-                            } split cleanly.",
+                            text = if (isDurationLimited) {
+                                "Saves & re-arms after ${norm.autoStopSilenceMinutes} min below threshold. Events > ${
+                                    Formatters.formatDurationShort(targetRecordingDurationSeconds)
+                                } split cleanly."
+                            } else {
+                                "Saves & re-arms after ${norm.autoStopSilenceMinutes} min below threshold (no file split limit)."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -836,7 +842,7 @@ private fun TriggerModeChip(
                     MaterialTheme.colorScheme.onSurfaceVariant
                 },
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                modifier = Modifier.autoScrollMarquee()
             )
         }
     }

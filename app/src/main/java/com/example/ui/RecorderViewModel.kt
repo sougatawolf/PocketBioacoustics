@@ -2,6 +2,7 @@ package com.example.ui
 
 import android.content.Context
 import android.content.Intent
+import android.content.IntentSender
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -37,7 +38,9 @@ import com.example.audio.VisualizerMode
 import com.example.data.RecorderPreferencesRepository
 import com.example.data.RecorderSettings
 import com.example.data.RecordingFile
+import com.example.data.RecordingMutationResult
 import com.example.data.RecordingRepository
+import com.example.data.RecordingScanSummary
 import com.example.data.RecordingSchedule
 import com.example.data.RecordingsFolderNaming
 import com.example.service.RecordingService
@@ -81,8 +84,26 @@ data class ArchiveUiState(
     val searchQuery: String = "",
     val sortOrder: ArchiveSortOrder = ArchiveSortOrder.NEWEST,
     val activeFolderDisplay: String = RecordingsFolderNaming.defaultDisplayFolder(),
-    val isCustomFolder: Boolean = false
+    val isCustomFolder: Boolean = false,
+    val pocketBioacousticsFilesCount: Int = 0,
+    val subfolderCount: Int = 0
 )
+
+sealed class PendingMediaConsentAction {
+    abstract val intentSender: IntentSender
+
+    data class Rename(
+        override val intentSender: IntentSender,
+        val recording: RecordingFile,
+        val newName: String
+    ) : PendingMediaConsentAction()
+
+    data class Delete(
+        override val intentSender: IntentSender,
+        val recording: RecordingFile,
+        val systemCompletedAction: Boolean = false
+    ) : PendingMediaConsentAction()
+}
 
 data class PlaybackInspectorState(
     val inspectedRecording: RecordingFile? = null,
@@ -104,6 +125,7 @@ private data class VisualizationMerge(
 private data class BatteryEstimateEngineSlice(
     val isIdle: Boolean,
     val workflowMode: CaptureWorkflowMode,
+    val handheldRecordingDurationEnabled: Boolean,
     val continuousNoGap: Boolean,
     val schedule: RecordingSchedule,
     val batteryProtectionEnabled: Boolean,
@@ -119,6 +141,7 @@ private data class BatteryEstimateEngineSlice(
 private data class StorageEstimateEngineSlice(
     val isIdle: Boolean,
     val workflowMode: CaptureWorkflowMode,
+    val handheldRecordingDurationEnabled: Boolean,
     val continuousNoGap: Boolean,
     val schedule: RecordingSchedule,
     val targetRecordingDurationSeconds: Int,
@@ -170,6 +193,7 @@ class RecorderViewModel(
             BatteryEstimateEngineSlice(
                 isIdle = recState.status == RecordingStatus.IDLE,
                 workflowMode = recState.workflowMode,
+                handheldRecordingDurationEnabled = recState.handheldRecordingDurationEnabled,
                 continuousNoGap = recState.continuousNoGap,
                 schedule = recState.schedule,
                 batteryProtectionEnabled = recState.batteryProtectionEnabled,
@@ -189,6 +213,7 @@ class RecorderViewModel(
             StorageEstimateEngineSlice(
                 isIdle = recState.status == RecordingStatus.IDLE,
                 workflowMode = recState.workflowMode,
+                handheldRecordingDurationEnabled = recState.handheldRecordingDurationEnabled,
                 continuousNoGap = recState.continuousNoGap,
                 schedule = recState.schedule,
                 targetRecordingDurationSeconds = recState.targetRecordingDurationSeconds,
@@ -209,6 +234,13 @@ class RecorderViewModel(
     ) { snapshot, recSlice, storedSettings, airplaneOn, calibrationProfile ->
         val isIdle = recSlice.isIdle
         val activeWorkflow = if (isIdle) storedSettings.workflowMode else recSlice.workflowMode
+        val activeHandheldDurationEnabled = if (isIdle) {
+            storedSettings.handheldRecordingDurationEnabled
+        } else {
+            recSlice.handheldRecordingDurationEnabled
+        }
+        val isDurationLimited = activeWorkflow != CaptureWorkflowMode.HANDHELD ||
+            activeHandheldDurationEnabled
         val activeTrigger = if (isIdle) storedSettings.acousticTrigger else recSlice.triggerConfig
         val effectiveContinuous = activeWorkflow == CaptureWorkflowMode.HANDHELD ||
             recSlice.continuousNoGap ||
@@ -221,11 +253,19 @@ class RecorderViewModel(
         val activeQuality = if (isIdle) storedSettings.quality else recSlice.quality
         val activeVisualizerMode = if (isIdle) storedSettings.visualizerMode else recSlice.visualizerMode
         val activeGpsMode = if (isIdle) storedSettings.gpsTagMode else recSlice.gpsTagMode
+        val estimateDurationSec = if (isDurationLimited) {
+            RecorderSettings.clampRecordingDurationForWorkflow(
+                recSlice.targetRecordingDurationSeconds,
+                activeWorkflow
+            )
+        } else {
+            RecorderSettings.MAX_RECORDING_DURATION_SECONDS
+        }
         BatteryPowerEstimator.estimate(
             snapshot = snapshot,
             protectionEnabled = recSlice.batteryProtectionEnabled,
             thresholdPercent = recSlice.minBatteryThresholdPercent,
-            recordingDurationSeconds = recSlice.targetRecordingDurationSeconds,
+            recordingDurationSeconds = estimateDurationSec,
             intervalSeconds = recSlice.targetIntervalSeconds,
             continuousNoGap = effectiveContinuous,
             sampleRateHz = activeQuality.sampleRateHz,
@@ -273,7 +313,10 @@ class RecorderViewModel(
         StorageEstimator.estimate(
             snapshot = snapshot,
             bytesPerSecond = activeQuality.bytesPerSecondFor(activeFormat),
-            recordingDurationSeconds = recSlice.targetRecordingDurationSeconds,
+            recordingDurationSeconds = RecorderSettings.clampRecordingDurationForWorkflow(
+                recSlice.targetRecordingDurationSeconds,
+                activeWorkflow
+            ),
             intervalSeconds = recSlice.targetIntervalSeconds,
             continuousNoGap = effectiveContinuous,
             schedule = effectiveSchedule
@@ -297,6 +340,13 @@ class RecorderViewModel(
     private val sortOrder = MutableStateFlow(ArchiveSortOrder.NEWEST)
     private val _transientMessage = MutableStateFlow<String?>(null)
     val transientMessage: StateFlow<String?> = _transientMessage
+
+    private val _pendingMediaConsent = MutableStateFlow<PendingMediaConsentAction?>(null)
+    val pendingMediaConsent: StateFlow<PendingMediaConsentAction?> = _pendingMediaConsent.asStateFlow()
+
+    private val _shouldAutoPromptAudioPermission = MutableStateFlow(false)
+    val shouldAutoPromptAudioPermission: StateFlow<Boolean> =
+        _shouldAutoPromptAudioPermission.asStateFlow()
 
     private val _updateUiState = MutableStateFlow(UpdateUiState())
     val updateUiState: StateFlow<UpdateUiState> = _updateUiState
@@ -323,13 +373,17 @@ class RecorderViewModel(
         recordingRepository.recordings,
         searchQuery,
         sortOrder,
-        settings
-    ) { allFiles, query, order, currentSettings ->
+        settings,
+        recordingRepository.lastScanSummary
+    ) { allFiles, query, order, currentSettings, scanSummary ->
         val filtered = if (query.isBlank()) {
             allFiles
         } else {
             val q = query.trim().lowercase()
-            allFiles.filter { it.displayName.lowercase().contains(q) }
+            allFiles.filter {
+                it.displayName.lowercase().contains(q) ||
+                    (it.relativeSubfolder?.lowercase()?.contains(q) == true)
+            }
         }
         val sorted = when (order) {
             ArchiveSortOrder.NEWEST -> filtered.sortedByDescending { it.createdAtMs }
@@ -337,6 +391,9 @@ class RecorderViewModel(
             ArchiveSortOrder.LONGEST -> filtered.sortedByDescending { it.durationMs }
             ArchiveSortOrder.LARGEST -> filtered.sortedByDescending { it.sizeBytes }
         }
+        val appFilesCount = allFiles.count { it.createdByPocketBioacoustics }
+        val folderSubCount = scanSummary?.subfolderCount
+            ?: allFiles.mapNotNull { it.relativeSubfolder }.distinct().size
         ArchiveUiState(
             recordings = sorted,
             totalFiles = allFiles.size,
@@ -348,7 +405,9 @@ class RecorderViewModel(
                 customTreeUri = currentSettings.customRecordingsTreeUri,
                 customLabel = currentSettings.customRecordingsFolderLabel
             ),
-            isCustomFolder = !currentSettings.customRecordingsTreeUri.isNullOrBlank()
+            isCustomFolder = !currentSettings.customRecordingsTreeUri.isNullOrBlank(),
+            pocketBioacousticsFilesCount = appFilesCount,
+            subfolderCount = folderSubCount
         )
     }.stateIn(
         scope = viewModelScope,
@@ -417,6 +476,11 @@ class RecorderViewModel(
             recordingEngine.syncIdleSettings(initialSettings)
             recordingRepository.refresh()
             storageMonitor.refresh()
+            if (!initialSettings.hasPromptedAudioReadPermission &&
+                initialSettings.customRecordingsTreeUri.isNullOrBlank()
+            ) {
+                _shouldAutoPromptAudioPermission.value = true
+            }
             if (!initialSettings.hasCompletedUiTour &&
                 recordingEngine.state.value.status == RecordingStatus.IDLE
             ) {
@@ -593,6 +657,33 @@ class RecorderViewModel(
         }
     }
 
+    fun markAudioPermissionPrompted() {
+        _shouldAutoPromptAudioPermission.value = false
+        viewModelScope.launch {
+            preferencesRepository.setHasPromptedAudioReadPermission(true)
+        }
+    }
+
+    fun consumeAutoPromptAudioPermission() {
+        _shouldAutoPromptAudioPermission.value = false
+        viewModelScope.launch {
+            preferencesRepository.setHasPromptedAudioReadPermission(true)
+        }
+    }
+
+    fun onAudioMediaPermissionChanged(granted: Boolean) {
+        _shouldAutoPromptAudioPermission.value = false
+        viewModelScope.launch {
+            preferencesRepository.setHasPromptedAudioReadPermission(true)
+            val summary = recordingRepository.refresh()
+            storageMonitor.refresh()
+            if (granted && !summary.isCustomFolder && summary.totalFiles > 0) {
+                val countLabel = if (summary.totalFiles == 1) "1 existing recording" else "${summary.totalFiles} existing recordings"
+                _transientMessage.value = "Detected $countLabel."
+            }
+        }
+    }
+
     fun refreshStorage() {
         storageMonitor.refresh()
     }
@@ -654,10 +745,12 @@ class RecorderViewModel(
     }
 
     fun setRecordingDurationSeconds(seconds: Int) {
-        val clamped = seconds.coerceIn(
-            RecorderSettings.MIN_RECORDING_DURATION_SECONDS,
-            RecorderSettings.MAX_RECORDING_DURATION_SECONDS
-        )
+        val activeWorkflow = if (recordingEngine.state.value.status == RecordingStatus.IDLE) {
+            settings.value.workflowMode
+        } else {
+            recordingEngine.state.value.workflowMode
+        }
+        val clamped = RecorderSettings.clampRecordingDurationForWorkflow(seconds, activeWorkflow)
         recordingEngine.updateRecordingDurationLive(clamped)
         durationSaveJob?.cancel()
         durationSaveJob = viewModelScope.launch {
@@ -687,6 +780,13 @@ class RecorderViewModel(
         recordingEngine.updateWorkflowModeLive(mode)
         viewModelScope.launch {
             preferencesRepository.setWorkflowMode(mode)
+        }
+    }
+
+    fun setHandheldRecordingDurationEnabled(enabled: Boolean) {
+        recordingEngine.updateHandheldRecordingDurationEnabledLive(enabled)
+        viewModelScope.launch {
+            preferencesRepository.setHandheldRecordingDurationEnabled(enabled)
         }
     }
 
@@ -896,9 +996,22 @@ class RecorderViewModel(
                 playbackManager.stop()
             }
             val ext = recording.fileExtension.ifEmpty { recording.format.extension }
-            val ok = recordingRepository.renameRecording(recording, newName)
             val clean = RecordingsFolderNaming.sanitizeRecordingBaseName(newName)
-            _transientMessage.value = if (ok) "Renamed to $clean.$ext" else "Could not rename file."
+            when (val res = recordingRepository.renameRecordingWithResult(recording, newName)) {
+                RecordingMutationResult.Success -> {
+                    _transientMessage.value = "Renamed to $clean.$ext"
+                }
+                RecordingMutationResult.Failed -> {
+                    _transientMessage.value = "Could not rename file."
+                }
+                is RecordingMutationResult.RecoverableConsentRequired -> {
+                    _pendingMediaConsent.value = PendingMediaConsentAction.Rename(
+                        intentSender = res.intentSender,
+                        recording = recording,
+                        newName = newName
+                    )
+                }
+            }
         }
     }
 
@@ -908,9 +1021,46 @@ class RecorderViewModel(
                 playbackManager.stop()
             }
             val ext = recording.fileExtension.ifEmpty { recording.format.extension }
-            val ok = recordingRepository.deleteRecording(recording)
-            storageMonitor.refresh()
-            _transientMessage.value = if (ok) "Deleted ${recording.displayName}.$ext" else "Could not delete file."
+            when (val res = recordingRepository.deleteRecordingWithResult(recording)) {
+                RecordingMutationResult.Success -> {
+                    storageMonitor.refresh()
+                    _transientMessage.value = "Deleted ${recording.displayName}.$ext"
+                }
+                RecordingMutationResult.Failed -> {
+                    _transientMessage.value = "Could not delete file."
+                }
+                is RecordingMutationResult.RecoverableConsentRequired -> {
+                    _pendingMediaConsent.value = PendingMediaConsentAction.Delete(
+                        intentSender = res.intentSender,
+                        recording = recording,
+                        systemCompletedAction = res.systemCompletedAction
+                    )
+                }
+            }
+        }
+    }
+
+    fun onMediaConsentResult(granted: Boolean) {
+        val pending = _pendingMediaConsent.value ?: return
+        _pendingMediaConsent.value = null
+        if (!granted) {
+            _transientMessage.value = "Permission needed to modify this pre-reinstall file."
+            return
+        }
+        when (pending) {
+            is PendingMediaConsentAction.Rename -> renameRecording(pending.recording, pending.newName)
+            is PendingMediaConsentAction.Delete -> {
+                if (pending.systemCompletedAction) {
+                    viewModelScope.launch {
+                        recordingRepository.finalizeExternalDelete(pending.recording)
+                        storageMonitor.refresh()
+                        val ext = pending.recording.fileExtension.ifEmpty { pending.recording.format.extension }
+                        _transientMessage.value = "Deleted ${pending.recording.displayName}.$ext"
+                    }
+                } else {
+                    deleteRecording(pending.recording)
+                }
+            }
         }
     }
 
@@ -942,9 +1092,9 @@ class RecorderViewModel(
         viewModelScope.launch {
             preferencesRepository.setCustomRecordingsFolder(treeUri.toString(), label)
             recordingRepository.setDestinationConfig(treeUri.toString(), label)
-            recordingRepository.refresh()
+            val summary = recordingRepository.refresh()
             storageMonitor.refresh()
-            _transientMessage.value = "Save folder set to $label"
+            _transientMessage.value = buildFolderScanMessage(label, summary)
         }
     }
 
@@ -956,9 +1106,25 @@ class RecorderViewModel(
         viewModelScope.launch {
             preferencesRepository.setCustomRecordingsFolder(null, null)
             recordingRepository.setDestinationConfig(null, null)
-            recordingRepository.refresh()
+            val summary = recordingRepository.refresh()
             storageMonitor.refresh()
-            _transientMessage.value = "Save folder reset to ${recordingRepository.activeFolderDisplayPath()}"
+            val folderLabel = recordingRepository.activeFolderDisplayPath()
+            _transientMessage.value = if (summary.totalFiles > 0) {
+                "Save folder reset to $folderLabel (${summary.totalFiles} file(s) found)"
+            } else {
+                "Save folder reset to $folderLabel"
+            }
+        }
+    }
+
+    private fun buildFolderScanMessage(label: String, summary: RecordingScanSummary): String {
+        return when {
+            summary.totalFiles == 0 ->
+                "Save folder set to $label — no supported audio files found"
+            summary.pocketBioacousticsFiles > 0 ->
+                "Save folder set to $label — ${summary.totalFiles} recording(s) (${summary.pocketBioacousticsFiles} by PocketBioacoustics)"
+            else ->
+                "Save folder set to $label — ${summary.totalFiles} audio file(s) found"
         }
     }
 

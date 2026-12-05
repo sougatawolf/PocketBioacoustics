@@ -5,7 +5,11 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
 import android.view.WindowManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -80,8 +84,10 @@ import com.example.audio.CaptureWorkflowMode
 import com.example.audio.MicrophoneDescriptorHelper
 import com.example.audio.RecordingStatus
 import com.example.audio.openAirplaneModeSettings
+import com.example.data.AudioMediaPermissionHelper
 import com.example.ui.components.AirplaneModeTipOverlay
 import com.example.ui.components.AuthorNoteLeftDialog
+import com.example.ui.components.LocalMarqueePaused
 import com.example.ui.components.UpdateAvailableDialog
 import com.example.ui.screens.ArchiveScreen
 import com.example.ui.screens.RecorderScreen
@@ -125,6 +131,50 @@ fun WaveLoopAppShell(
     val transientMessage by viewModel.transientMessage.collectAsStateWithLifecycle()
     val updateUiState by viewModel.updateUiState.collectAsStateWithLifecycle()
     val uiTourState by viewModel.uiTourState.collectAsStateWithLifecycle()
+    val pendingMediaConsent by viewModel.pendingMediaConsent.collectAsStateWithLifecycle()
+    val shouldAutoPromptAudio by viewModel.shouldAutoPromptAudioPermission.collectAsStateWithLifecycle()
+
+    val requiredAudioPermission = remember { AudioMediaPermissionHelper.requiredPermission() }
+    var hasAudioReadPermission by remember {
+        mutableStateOf(AudioMediaPermissionHelper.hasAudioReadPermission(context))
+    }
+    var audioBannerDismissed by rememberSaveable { mutableStateOf(false) }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val nowHasPermission = granted || AudioMediaPermissionHelper.hasAudioReadPermission(context)
+        hasAudioReadPermission = nowHasPermission
+        viewModel.onAudioMediaPermissionChanged(nowHasPermission)
+    }
+
+    val mediaConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        viewModel.onMediaConsentResult(result.resultCode == Activity.RESULT_OK)
+    }
+
+    LaunchedEffect(pendingMediaConsent) {
+        val pending = pendingMediaConsent ?: return@LaunchedEffect
+        runCatching {
+            mediaConsentLauncher.launch(
+                IntentSenderRequest.Builder(pending.intentSender).build()
+            )
+        }.onFailure {
+            viewModel.onMediaConsentResult(false)
+        }
+    }
+
+    LaunchedEffect(shouldAutoPromptAudio, uiTourState.isActive, hasAudioReadPermission) {
+        if (shouldAutoPromptAudio &&
+            !uiTourState.isActive &&
+            requiredAudioPermission != null &&
+            !hasAudioReadPermission
+        ) {
+            viewModel.consumeAutoPromptAudioPermission()
+            audioPermissionLauncher.launch(requiredAudioPermission)
+        }
+    }
 
     var showAuthorNoteDialog by rememberSaveable { mutableStateOf(false) }
     var showAirplaneModeTip by remember { mutableStateOf(false) }
@@ -225,6 +275,15 @@ fun WaveLoopAppShell(
                     if (viewModel.refreshAirplaneMode()) {
                         showAirplaneModeTip = false
                     }
+                    val permNow = AudioMediaPermissionHelper.hasAudioReadPermission(context)
+                    if (permNow != hasAudioReadPermission) {
+                        hasAudioReadPermission = permNow
+                        if (permNow) {
+                            viewModel.onAudioMediaPermissionChanged(true)
+                        }
+                    } else if (currentRoute == ROUTE_ARCHIVE) {
+                        viewModel.refreshRecordings()
+                    }
                 }
                 Lifecycle.Event.ON_PAUSE -> isAppResumed = false
                 else -> Unit
@@ -258,7 +317,10 @@ fun WaveLoopAppShell(
         }
     }
 
-    CompositionLocalProvider(LocalTourTargetRegistry provides tourTargetRegistry) {
+    CompositionLocalProvider(
+        LocalTourTargetRegistry provides tourTargetRegistry,
+        LocalMarqueePaused provides recordingState.batterySaverUiDimmed
+    ) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useNavigationRail = maxWidth >= 600.dp
 
@@ -405,6 +467,7 @@ fun WaveLoopAppShell(
                                 onLowCutFilterChanged = viewModel::setLowCutFilterHz,
                                 onAcousticTriggerChanged = viewModel::setAcousticTriggerConfig,
                                 onWorkflowModeChanged = viewModel::setWorkflowMode,
+                                onHandheldRecordingDurationEnabledChanged = viewModel::setHandheldRecordingDurationEnabled,
                                 onShowMessage = viewModel::showMessage,
                                 onScheduleChanged = viewModel::setSchedule,
                                 onBatteryProtectionChanged = viewModel::setBatteryProtectionEnabled,
@@ -423,6 +486,28 @@ fun WaveLoopAppShell(
                                 playbackInspectorState = playbackInspectorState,
                                 storageUsageEstimate = storageUsageEstimate,
                                 isRecordingActive = recordingState.status != RecordingStatus.IDLE,
+                                showAudioAutoDetectPrompt = !archiveState.isCustomFolder &&
+                                    requiredAudioPermission != null &&
+                                    !hasAudioReadPermission &&
+                                    !audioBannerDismissed,
+                                onRequestAudioPermission = {
+                                    requiredAudioPermission?.let { perm ->
+                                        viewModel.markAudioPermissionPrompted()
+                                        audioPermissionLauncher.launch(perm)
+                                    }
+                                },
+                                onOpenAppSettings = {
+                                    runCatching {
+                                        val settingsIntent = Intent(
+                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            Uri.fromParts("package", context.packageName, null)
+                                        )
+                                        context.startActivity(settingsIntent)
+                                    }.onFailure {
+                                        viewModel.showMessage("Could not open app settings.")
+                                    }
+                                },
+                                onDismissAudioAutoDetectPrompt = { audioBannerDismissed = true },
                                 onRefresh = viewModel::refreshRecordings,
                                 onSelectCustomFolder = { uri ->
                                     viewModel.selectCustomRecordingsFolder(context, uri)

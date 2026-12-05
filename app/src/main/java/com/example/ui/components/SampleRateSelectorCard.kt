@@ -122,7 +122,9 @@ fun SampleRateSelectorCard(
                     Text(
                         text = subtitle,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        modifier = Modifier.autoScrollMarquee()
                     )
                 }
 
@@ -171,7 +173,9 @@ fun SampleRateSelectorCard(
                                     "UP TO ${capabilities.maxQuality.shortLabel}"
                                 },
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }

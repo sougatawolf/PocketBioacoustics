@@ -271,7 +271,7 @@ fun LowCutFilterButton(
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    modifier = Modifier.autoScrollMarquee()
                 )
                 Text(
                     text = when {
@@ -286,7 +286,7 @@ fun LowCutFilterButton(
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    modifier = Modifier.autoScrollMarquee()
                 )
             }
         }

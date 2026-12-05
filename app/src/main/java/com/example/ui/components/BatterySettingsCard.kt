@@ -271,7 +271,7 @@ fun BatteryIconGraphic(
                         MaterialTheme.colorScheme.onSurface
                     },
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    modifier = Modifier.autoScrollMarquee()
                 )
                 Text(
                     text = if (estimate.isCharging) "CHG • $guardLabel" else "Guard $guardLabel",
@@ -282,7 +282,7 @@ fun BatteryIconGraphic(
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    modifier = Modifier.autoScrollMarquee()
                 )
             }
         }
@@ -838,7 +838,9 @@ private fun BatteryStatBox(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .autoScrollMarquee()
             )
             Text(
                 text = value,
@@ -849,7 +851,9 @@ private fun BatteryStatBox(
                     MaterialTheme.colorScheme.onSurface
                 },
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .autoScrollMarquee()
             )
         }
     }

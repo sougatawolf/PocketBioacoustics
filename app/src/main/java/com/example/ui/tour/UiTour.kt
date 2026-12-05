@@ -127,7 +127,7 @@ object UiTourCatalog {
             route = ROUTE_STUDIO,
             tier = TourTier.INTERMEDIATE,
             title = "Recording Duration",
-            description = "Choose how long each audio segment records (30 sec to 60 min) before saving and rolling cleanly to the next file."
+            description = "Default is Off in Handheld (single continuous file until Stop; tap Custom for 1–60 min fragments), or 30 sec to 60 min per file in Field ARU."
         ),
         UiTourStep(
             targetId = TourTargetId.STUDIO_INTERVAL,

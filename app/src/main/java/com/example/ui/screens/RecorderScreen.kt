@@ -20,10 +20,11 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -58,6 +59,7 @@ import androidx.compose.material.icons.rounded.RadioButtonChecked
 import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -100,7 +102,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -140,6 +141,7 @@ import com.example.ui.components.LowCutFilterCard
 import com.example.ui.components.RecordingDurationCard
 import com.example.ui.components.SampleRateSelectorCard
 import com.example.ui.components.ScheduleSettingsCard
+import com.example.ui.components.autoScrollMarquee
 import com.example.ui.tour.LocalTourTargetRegistry
 import com.example.ui.tour.TourTargetId
 import com.example.ui.tour.tourTarget
@@ -176,6 +178,7 @@ fun RecorderScreen(
     onLowCutFilterChanged: (Int) -> Unit,
     onAcousticTriggerChanged: (AcousticTriggerConfig) -> Unit,
     onWorkflowModeChanged: (CaptureWorkflowMode) -> Unit,
+    onHandheldRecordingDurationEnabledChanged: (Boolean) -> Unit = {},
     onShowMessage: (String) -> Unit,
     onScheduleChanged: (RecordingSchedule) -> Unit,
     onBatteryProtectionChanged: (Boolean) -> Unit,
@@ -425,6 +428,12 @@ fun RecorderScreen(
             val isIdle = recordingState.status == RecordingStatus.IDLE
             val activeWorkflowMode = if (isIdle) settings.workflowMode else recordingState.workflowMode
             val isHandheld = activeWorkflowMode == CaptureWorkflowMode.HANDHELD
+            val activeHandheldDurationEnabled = if (isIdle) {
+                settings.handheldRecordingDurationEnabled
+            } else {
+                recordingState.handheldRecordingDurationEnabled
+            }
+            val isDurationLimited = !isHandheld || activeHandheldDurationEnabled
             val activeQuality = if (isIdle) settings.quality else recordingState.quality
             val activeFormat = if (isIdle) settings.fileFormat else recordingState.fileFormat
             val activeVisualizerMode = if (isIdle) settings.visualizerMode else recordingState.visualizerMode
@@ -435,6 +444,10 @@ fun RecorderScreen(
             val activeSchedule = if (isIdle) settings.schedule else recordingState.schedule
             val activeTriggerConfig = (if (isIdle) settings.acousticTrigger else recordingState.triggerConfig)
                 .normalizedForSampleRate(activeQuality.sampleRateHz)
+            val activeRecordingDurationSeconds = RecorderSettings.clampRecordingDurationForWorkflow(
+                if (isIdle) settings.recordingDurationSeconds else recordingState.targetRecordingDurationSeconds,
+                activeWorkflowMode
+            )
 
             // App Brand & Live Status Pill
             StudioBrandHeader(
@@ -490,7 +503,7 @@ fun RecorderScreen(
                                     style = MaterialTheme.typography.labelLarge,
                                     color = MaterialTheme.colorScheme.onTertiaryContainer,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    modifier = Modifier.autoScrollMarquee()
                                 )
                             }
                             Text(
@@ -534,6 +547,7 @@ fun RecorderScreen(
             TelemetryCard(
                 recordingState = recordingState,
                 workflowMode = activeWorkflowMode,
+                isDurationLimited = isDurationLimited,
                 fileFormat = activeFormat,
                 sampleRateHz = activeQuality.sampleRateHz,
                 visualizerMode = activeVisualizerMode,
@@ -554,6 +568,13 @@ fun RecorderScreen(
                 )
             }
 
+            AnimatedVisibility(visible = isHandheld && activeHandheldDurationEnabled) {
+                HandheldFragmentWarningBanner(
+                    fragmentDurationSeconds = activeRecordingDurationSeconds,
+                    pauseAnimation = recordingState.batterySaverUiDimmed
+                )
+            }
+
             var showBatteryGuardDialog by remember { mutableStateOf(false) }
             var showLowCutDialog by remember { mutableStateOf(false) }
 
@@ -570,6 +591,10 @@ fun RecorderScreen(
                     } else {
                         onStopRecording()
                     }
+                },
+                onStopRecording = onStopRecording,
+                onArmedSingleTapHint = {
+                    onShowMessage("Double-tap Record or tap Capture to start recording.")
                 },
                 onPauseOrResume = {
                     if (recordingState.status == RecordingStatus.RECORDING) {
@@ -639,7 +664,8 @@ fun RecorderScreen(
                 liveBandLevelDb = recordingState.triggerBandLevelDb,
                 preRecordBufferedMs = recordingState.triggerPreRecordBufferedMs,
                 autoStopRemainingMs = recordingState.triggerAutoStopRemainingMs,
-                targetRecordingDurationSeconds = recordingState.targetRecordingDurationSeconds,
+                targetRecordingDurationSeconds = activeRecordingDurationSeconds,
+                isDurationLimited = isDurationLimited,
                 lowCutFilterHz = activeLowCutHz,
                 onConfigChanged = { newConfig ->
                     val justTurnedOn = !activeTriggerConfig.isArmedBufferMode && newConfig.isArmedBufferMode
@@ -680,12 +706,16 @@ fun RecorderScreen(
                 )
             }
 
-            // Setting 1: Recording Duration per audio file (30s to 60m)
+            // Setting 1: Recording Duration per audio file (30s..60m ARU; Off by default in Handheld with Custom 1m..60m)
             RecordingDurationCard(
-                recordingDurationSeconds = recordingState.targetRecordingDurationSeconds,
+                recordingDurationSeconds = activeRecordingDurationSeconds,
                 quality = activeQuality,
                 fileFormat = activeFormat,
                 isRecordingActive = !isIdle,
+                minDurationSeconds = RecorderSettings.minRecordingDurationSecondsFor(activeWorkflowMode),
+                isHandheldMode = isHandheld,
+                handheldDurationEnabled = activeHandheldDurationEnabled,
+                onHandheldDurationEnabledChanged = onHandheldRecordingDurationEnabledChanged,
                 onDurationSelected = onRecordingDurationChanged,
                 modifier = Modifier.tourTarget(TourTargetId.STUDIO_DURATION)
             )
@@ -696,7 +726,7 @@ fun RecorderScreen(
                     IntervalSettingsCard(
                         intervalSeconds = recordingState.targetIntervalSeconds,
                         continuousNoGap = recordingState.continuousNoGap || activeTriggerConfig.isArmedBufferMode,
-                        recordingDurationSeconds = recordingState.targetRecordingDurationSeconds,
+                        recordingDurationSeconds = activeRecordingDurationSeconds,
                         onIntervalSelected = onIntervalChanged,
                         onContinuousNoGapChanged = onContinuousNoGapChanged,
                         isTriggerActive = activeTriggerConfig.isArmedBufferMode,
@@ -719,7 +749,7 @@ fun RecorderScreen(
                 selectedMicKey = activeMicKey,
                 selectedInputSource = activeInputSource,
                 fileFormat = activeFormat,
-                intervalSeconds = recordingState.targetRecordingDurationSeconds,
+                intervalSeconds = activeRecordingDurationSeconds,
                 isRecordingActive = !isIdle,
                 onQualitySelected = onQualityChanged,
                 onMicSelected = { micKey ->
@@ -781,7 +811,7 @@ fun RecorderScreen(
                                         style = MaterialTheme.typography.labelLarge,
                                         color = MaterialTheme.colorScheme.onTertiaryContainer,
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        modifier = Modifier.autoScrollMarquee()
                                     )
                                     Text(
                                         text = "Duration ${
@@ -883,7 +913,7 @@ private fun WorkflowModeSwitchBar(
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 },
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                modifier = Modifier.autoScrollMarquee()
                             )
                         }
                     }
@@ -900,8 +930,10 @@ private fun WorkflowModeSwitchBar(
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 4.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp)
+                .autoScrollMarquee()
         )
     }
 }
@@ -967,16 +999,18 @@ private fun StudioBrandHeader(
                     style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.testTag("app_brand_title")
+                    modifier = Modifier
+                        .autoScrollMarquee()
+                        .testTag("app_brand_title")
                 )
                 Text(
                     text = stringResource(R.string.author_attribution),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.testTag("app_author_attribution")
+                    modifier = Modifier
+                        .autoScrollMarquee()
+                        .testTag("app_author_attribution")
                 )
             }
         }
@@ -1357,6 +1391,7 @@ private fun MicrophonePermissionCard(
 private fun TelemetryCard(
     recordingState: RecordingState,
     workflowMode: CaptureWorkflowMode,
+    isDurationLimited: Boolean,
     fileFormat: RecordingFileFormat,
     sampleRateHz: Int,
     visualizerMode: VisualizerMode,
@@ -1377,7 +1412,11 @@ private fun TelemetryCard(
     val isIntervalWaiting = recordingState.status == RecordingStatus.WAITING_INTERVAL
     val isScheduleWaiting = recordingState.status == RecordingStatus.WAITING_SCHEDULE
     val isWaiting = isIntervalWaiting || isScheduleWaiting
-    val recDurationTargetMs = recordingState.targetRecordingDurationSeconds.toLong() * 1000L
+    val effectiveDurationSec = RecorderSettings.clampRecordingDurationForWorkflow(
+        recordingState.targetRecordingDurationSeconds,
+        workflowMode
+    )
+    val recDurationTargetMs = effectiveDurationSec.toLong() * 1000L
     val elapsedText = when {
         isScheduleWaiting && recordingState.nextCycleCountdownMs >= 24 * 3600_000L ->
             RecordingSchedule.formatCountdownCompact(recordingState.nextCycleCountdownMs)
@@ -1434,20 +1473,21 @@ private fun TelemetryCard(
                             MaterialTheme.colorScheme.onSurfaceVariant
                         },
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier
+                            .weight(1f)
+                            .autoScrollMarquee()
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = if (isArmedBuffer) {
-                            String.format(
+                        text = when {
+                            isArmedBuffer -> String.format(
                                 Locale.US,
                                 "PRE %.1f/%ds",
                                 recordingState.triggerPreRecordBufferedMs / 1000.0,
                                 triggerConfig.preRecordSeconds
                             )
-                        } else {
-                            "$elapsedText / $targetText"
+                            !isDurationLimited -> "$elapsedText • Continuous"
+                            else -> "$elapsedText / $targetText"
                         },
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                         color = when {
@@ -1484,7 +1524,7 @@ private fun TelemetryCard(
                                 else -> MaterialTheme.colorScheme.onSurfaceVariant
                             },
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            modifier = Modifier.autoScrollMarquee()
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
@@ -1500,6 +1540,7 @@ private fun TelemetryCard(
                             text = when {
                                 isArmedPreRec -> "${triggerConfig.preRecordSeconds}s RING BUFFER"
                                 isArmedTrigger -> "THRESH ≥ ${triggerConfig.amplitudeThresholdDb.roundToInt()} dB"
+                                !isDurationLimited -> "NO TIME LIMIT"
                                 else -> "FILE $targetText"
                             },
                             style = MaterialTheme.typography.labelMedium,
@@ -1536,7 +1577,11 @@ private fun TelemetryCard(
                             text = when {
                                 isLowBatteryPaused -> "Charge or lower limit"
                                 isScheduleWaiting -> nextScheduleLabel
-                                isArmedPreRec -> "Tap Capture below to save tail"
+                                isArmedPreRec -> if (isHandheld) {
+                                    "Double-tap Record or tap Capture"
+                                } else {
+                                    "Tap Capture below to save tail"
+                                }
                                 isArmedTrigger -> if (triggerConfig.preRecordSeconds > 0) {
                                     "Pre-rec ${triggerConfig.preRecordSeconds}s • ${triggerConfig.bandSummaryLabel(sampleRateHz)}"
                                 } else {
@@ -1545,7 +1590,11 @@ private fun TelemetryCard(
                                 isTriggeredRecording ->
                                     "Stop ${Formatters.formatDurationHms(recordingState.triggerAutoStopRemainingMs)} quiet"
                                 isIntervalWaiting -> "Waiting $intShort interval"
-                                isActive -> "Split in $remainingText"
+                                isActive -> if (!isDurationLimited) {
+                                    "Manual Stop / Split"
+                                } else {
+                                    "Split in $remainingText"
+                                }
                                 triggerConfig.preRecordOnly ->
                                     "Pre-Rec ${triggerConfig.preRecordSeconds}s • Manual capture"
                                 triggerConfig.enabled ->
@@ -1684,7 +1733,9 @@ private fun TelemetryCard(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            modifier = Modifier
+                                .weight(1f)
+                                .autoScrollMarquee()
                         )
                     }
                 }
@@ -1727,6 +1778,22 @@ private fun TelemetryChip(
     }
 }
 
+internal fun isHandheldArmedStandby(recordingState: RecordingState): Boolean {
+    val isArmedBuffer = recordingState.status == RecordingStatus.ARMED_PRE_RECORD ||
+        recordingState.status == RecordingStatus.ARMED_TRIGGER
+    return recordingState.workflowMode == CaptureWorkflowMode.HANDHELD && isArmedBuffer
+}
+
+internal fun shouldShowStopBesidePause(recordingState: RecordingState): Boolean {
+    val isActive = recordingState.status != RecordingStatus.IDLE
+    val isArmedBuffer = recordingState.status == RecordingStatus.ARMED_PRE_RECORD ||
+        recordingState.status == RecordingStatus.ARMED_TRIGGER
+    return isActive &&
+        recordingState.workflowMode == CaptureWorkflowMode.HANDHELD &&
+        (isArmedBuffer || recordingState.triggerConfig.isArmedBufferMode)
+}
+
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun TransportDeck(
     recordingState: RecordingState,
@@ -1735,6 +1802,8 @@ private fun TransportDeck(
     onLowCutClick: () -> Unit,
     onBatteryGuardClick: () -> Unit,
     onRecordOrStop: () -> Unit,
+    onStopRecording: () -> Unit,
+    onArmedSingleTapHint: () -> Unit,
     onPauseOrResume: () -> Unit,
     onSplitNow: () -> Unit,
     onTriggerNextNow: () -> Unit
@@ -1743,6 +1812,8 @@ private fun TransportDeck(
     val isArmedPreRec = recordingState.status == RecordingStatus.ARMED_PRE_RECORD
     val isArmedTrigger = recordingState.status == RecordingStatus.ARMED_TRIGGER
     val isArmedBuffer = isArmedPreRec || isArmedTrigger
+    val isHandheldArmedStandby = isHandheldArmedStandby(recordingState)
+    val showStopBesidePause = shouldShowStopBesidePause(recordingState)
     val isPaused = recordingState.status == RecordingStatus.PAUSED
     val isLowBatteryPaused = recordingState.status == RecordingStatus.PAUSED_LOW_BATTERY
     val isIntervalWaiting = recordingState.status == RecordingStatus.WAITING_INTERVAL
@@ -1754,11 +1825,12 @@ private fun TransportDeck(
         label = "record_btn_scale"
     )
 
+    val keepCenterAsRecord = !isActive || isHandheldArmedStandby
     val buttonColor by animateColorAsState(
-        targetValue = if (isActive) {
-            MaterialTheme.colorScheme.surfaceContainerHighest
-        } else {
+        targetValue = if (keepCenterAsRecord) {
             MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHighest
         },
         label = "record_btn_color"
     )
@@ -1839,35 +1911,60 @@ private fun TransportDeck(
                     }
                 }
 
-                Button(
-                    onClick = onRecordOrStop,
-                    shape = CircleShape,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = buttonColor,
-                        contentColor = if (isActive) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onPrimary
+                if (isHandheldArmedStandby) {
+                    Surface(
+                        shape = CircleShape,
+                        color = buttonColor,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        border = BorderStroke(2.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .size(76.dp)
+                            .clip(CircleShape)
+                            .combinedClickable(
+                                onClick = onArmedSingleTapHint,
+                                onDoubleClick = onTriggerNextNow
+                            )
+                            .testTag("record_toggle_button")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.RadioButtonChecked,
+                                contentDescription = "Double-tap to capture pre-recorded audio and start recording",
+                                modifier = Modifier.size(34.dp)
+                            )
                         }
-                    ),
-                    border = if (isActive) {
-                        BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
-                    } else {
-                        null
-                    },
-                    modifier = Modifier
-                        .size(76.dp)
-                        .testTag("record_toggle_button")
-                ) {
-                    Icon(
-                        imageVector = if (isActive) Icons.Rounded.Stop else Icons.Rounded.RadioButtonChecked,
-                        contentDescription = if (isActive) {
-                            stringResource(R.string.action_stop)
+                    }
+                } else {
+                    Button(
+                        onClick = onRecordOrStop,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = buttonColor,
+                            contentColor = if (isActive) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onPrimary
+                            }
+                        ),
+                        border = if (isActive) {
+                            BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
                         } else {
-                            stringResource(R.string.action_record)
+                            null
                         },
-                        modifier = Modifier.size(34.dp)
-                    )
+                        modifier = Modifier
+                            .size(76.dp)
+                            .testTag("record_toggle_button")
+                    ) {
+                        Icon(
+                            imageVector = if (isActive) Icons.Rounded.Stop else Icons.Rounded.RadioButtonChecked,
+                            contentDescription = if (isActive) {
+                                stringResource(R.string.action_stop)
+                            } else {
+                                stringResource(R.string.action_record)
+                            },
+                            modifier = Modifier.size(34.dp)
+                        )
+                    }
                 }
             }
 
@@ -1889,12 +1986,12 @@ private fun TransportDeck(
             }
         }
 
-        // Active session secondary controls (Pause/Resume & Capture / Record Now / Split) placed cleanly underneath
-        // so the Record/Stop button remains centered at all times.
+        // Active session secondary controls (Pause/Resume, dedicated Stop when armed in Handheld, & Capture/Split)
         AnimatedVisibility(visible = isActive && !isLowBatteryPaused) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
             ) {
                 FilledTonalButton(
                     onClick = onPauseOrResume,
@@ -1922,8 +2019,38 @@ private fun TransportDeck(
                     Text(
                         text = if (isPaused) "Resume" else "Pause",
                         style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1
+                        maxLines = 1,
+                        softWrap = false
                     )
+                }
+
+                if (showStopBesidePause) {
+                    FilledTonalButton(
+                        onClick = onStopRecording,
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer
+                        ),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .minimumInteractiveComponentSize()
+                            .testTag("stop_beside_pause_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Stop,
+                            contentDescription = stringResource(R.string.action_stop),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Stop",
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
 
                 val canForceRecordNow = isIntervalWaiting || isArmedBuffer
@@ -1970,7 +2097,8 @@ private fun TransportDeck(
                                 else -> "Split Segment"
                             },
                             style = MaterialTheme.typography.labelLarge,
-                            maxLines = 1
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 }
@@ -2046,12 +2174,60 @@ private fun RecordingScheduleMarqueeBanner(
                     maxLines = 1,
                     modifier = Modifier
                         .weight(1f)
-                        .basicMarquee(
-                            iterations = if (pauseAnimation) 0 else Int.MAX_VALUE,
-                            velocity = 36.dp
-                        )
+                        .autoScrollMarquee(paused = pauseAnimation)
                 )
             }
+        }
+    }
+}
+
+internal fun buildHandheldFragmentWarningText(fragmentDurationSeconds: Int): String {
+    val clamped = fragmentDurationSeconds.coerceIn(
+        RecorderSettings.MIN_HANDHELD_RECORDING_DURATION_SECONDS,
+        RecorderSettings.MAX_RECORDING_DURATION_SECONDS
+    )
+    val fragmentLabel = Formatters.formatRecordingDurationVerbose(clamped)
+    return "HANDHELD • Minimum duration 1 min • Records continuously in $fragmentLabel fragments   "
+}
+
+@Composable
+private fun HandheldFragmentWarningBanner(
+    fragmentDurationSeconds: Int,
+    pauseAnimation: Boolean
+) {
+    val accentColor = MaterialTheme.colorScheme.secondary
+    val warningText = buildHandheldFragmentWarningText(fragmentDurationSeconds)
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("handheld_fragment_warning_banner")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.WarningAmber,
+                contentDescription = "Handheld minimum 1 min fragment warning",
+                tint = accentColor,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = warningText,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                modifier = Modifier
+                    .weight(1f)
+                    .autoScrollMarquee(paused = pauseAnimation)
+            )
         }
     }
 }

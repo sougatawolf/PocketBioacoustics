@@ -52,7 +52,9 @@ data class RecorderSettings(
     val selectedMicKey: String = MicrophoneOption.KEY_AUTO,
     val audioInputSource: AudioInputSource = AudioInputSource.MIC,
     val hasCompletedUiTour: Boolean = false,
-    val workflowMode: CaptureWorkflowMode = CaptureWorkflowMode.FIELD_ARU
+    val workflowMode: CaptureWorkflowMode = CaptureWorkflowMode.FIELD_ARU,
+    val handheldRecordingDurationEnabled: Boolean = false,
+    val hasPromptedAudioReadPermission: Boolean = false
 ) {
     val effectiveContinuousNoGap: Boolean
         get() = workflowMode == CaptureWorkflowMode.HANDHELD ||
@@ -66,11 +68,17 @@ data class RecorderSettings(
             schedule
         }
 
+    val isRecordingDurationLimited: Boolean
+        get() = workflowMode != CaptureWorkflowMode.HANDHELD || handheldRecordingDurationEnabled
+
+    val effectiveRecordingDurationSeconds: Int
+        get() = clampRecordingDurationForWorkflow(recordingDurationSeconds, workflowMode)
+
     val totalCycleSeconds: Int
         get() = if (effectiveContinuousNoGap) {
-            recordingDurationSeconds
+            effectiveRecordingDurationSeconds
         } else {
-            recordingDurationSeconds + intervalSeconds
+            effectiveRecordingDurationSeconds + intervalSeconds
         }
 
     companion object {
@@ -79,10 +87,29 @@ data class RecorderSettings(
         const val MAX_INTERVAL_SECONDS = 86400
         const val DEFAULT_INTERVAL_SECONDS = 1800 // 30 min
 
-        // Recording Duration (length of each WAV recording): 30 sec to 60 min (max 60 min even in continuous)
+        // Recording Duration (length of each audio file): 30 sec to 60 min in Field ARU; 1 min (60s) minimum in Handheld
         const val MIN_RECORDING_DURATION_SECONDS = 30
+        const val MIN_HANDHELD_RECORDING_DURATION_SECONDS = 60
         const val MAX_RECORDING_DURATION_SECONDS = 3600
         const val DEFAULT_RECORDING_DURATION_SECONDS = 300 // 5 min
+
+        fun minRecordingDurationSecondsFor(workflowMode: CaptureWorkflowMode): Int {
+            return if (workflowMode == CaptureWorkflowMode.HANDHELD) {
+                MIN_HANDHELD_RECORDING_DURATION_SECONDS
+            } else {
+                MIN_RECORDING_DURATION_SECONDS
+            }
+        }
+
+        fun clampRecordingDurationForWorkflow(
+            seconds: Int,
+            workflowMode: CaptureWorkflowMode
+        ): Int {
+            return seconds.coerceIn(
+                minRecordingDurationSecondsFor(workflowMode),
+                MAX_RECORDING_DURATION_SECONDS
+            )
+        }
 
         // Battery guard threshold: 5% to 80%
         const val MIN_BATTERY_THRESHOLD_PERCENT = 5
@@ -129,6 +156,8 @@ class RecorderPreferencesRepository(private val context: Context) {
         val TRIGGER_AUTO_STOP_SILENCE_MINUTES = intPreferencesKey("trigger_auto_stop_silence_minutes")
         val TRIGGER_PRE_RECORD_ONLY = booleanPreferencesKey("trigger_pre_record_only")
         val WORKFLOW_MODE = stringPreferencesKey("capture_workflow_mode")
+        val HANDHELD_RECORDING_DURATION_ENABLED =
+            booleanPreferencesKey("handheld_recording_duration_enabled")
 
         val GITHUB_UPDATE_REPO = stringPreferencesKey("github_update_repo")
         val UPDATE_CHECK_FREQUENCY = stringPreferencesKey("update_check_frequency")
@@ -139,6 +168,8 @@ class RecorderPreferencesRepository(private val context: Context) {
         val SELECTED_MIC_KEY = stringPreferencesKey("selected_mic_key")
         val AUDIO_INPUT_SOURCE = stringPreferencesKey("audio_input_source")
         val HAS_COMPLETED_UI_TOUR = booleanPreferencesKey("has_completed_ui_tour")
+        val HAS_PROMPTED_AUDIO_READ_PERMISSION =
+            booleanPreferencesKey("has_prompted_audio_read_permission")
 
         val CAL_STANDBY_MA = doublePreferencesKey("cal_standby_ma")
         val CAL_STANDBY_MIN = doublePreferencesKey("cal_standby_min")
@@ -244,6 +275,10 @@ class RecorderPreferencesRepository(private val context: Context) {
             ?: MicrophoneOption.KEY_AUTO
         val audioInputSource = AudioInputSource.fromStoredName(prefs[Keys.AUDIO_INPUT_SOURCE])
         val hasCompletedUiTour = prefs[Keys.HAS_COMPLETED_UI_TOUR] ?: false
+        val handheldRecordingDurationEnabled =
+            prefs[Keys.HANDHELD_RECORDING_DURATION_ENABLED] ?: false
+        val hasPromptedAudioReadPermission =
+            prefs[Keys.HAS_PROMPTED_AUDIO_READ_PERMISSION] ?: false
 
         RecorderSettings(
             intervalSeconds = clampedInterval,
@@ -267,7 +302,9 @@ class RecorderPreferencesRepository(private val context: Context) {
             selectedMicKey = selectedMicKey,
             audioInputSource = audioInputSource,
             hasCompletedUiTour = hasCompletedUiTour,
-            workflowMode = workflowMode
+            workflowMode = workflowMode,
+            handheldRecordingDurationEnabled = handheldRecordingDurationEnabled,
+            hasPromptedAudioReadPermission = hasPromptedAudioReadPermission
         )
     }
 
@@ -386,6 +423,12 @@ class RecorderPreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun setHandheldRecordingDurationEnabled(enabled: Boolean) {
+        context.recorderDataStore.edit { prefs ->
+            prefs[Keys.HANDHELD_RECORDING_DURATION_ENABLED] = enabled
+        }
+    }
+
     suspend fun setGithubUpdateRepo(repoSlug: String) {
         context.recorderDataStore.edit { prefs ->
             prefs[Keys.GITHUB_UPDATE_REPO] = repoSlug.trim()
@@ -443,6 +486,12 @@ class RecorderPreferencesRepository(private val context: Context) {
     suspend fun setHasCompletedUiTour(completed: Boolean) {
         context.recorderDataStore.edit { prefs ->
             prefs[Keys.HAS_COMPLETED_UI_TOUR] = completed
+        }
+    }
+
+    suspend fun setHasPromptedAudioReadPermission(prompted: Boolean) {
+        context.recorderDataStore.edit { prefs ->
+            prefs[Keys.HAS_PROMPTED_AUDIO_READ_PERMISSION] = prompted
         }
     }
 

@@ -22,9 +22,18 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Generate Debug Keystore
+      - name: Decode AI Studio Debug Keystore
         run: |
-          keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          if [ ! -f "debug.keystore.base64" ]; then
+            echo "ERROR: debug.keystore.base64 not found! Refusing to generate an incompatible random keystore."
+            exit 1
+          fi
+          python3 - << 'EOF'
+          import base64, pathlib
+          raw = pathlib.Path("debug.keystore.base64").read_text(encoding="utf-8")
+          pathlib.Path("debug.keystore").write_bytes(base64.b64decode(raw))
+          EOF
+          keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -36,15 +45,22 @@ jobs:
           import json, os, pathlib, re
 
           version = None
+          base_version_code = None
 
-          # 1. Read versionName from Gradle files created/edited in AI Studio
+          # 1. Read versionName and base versionCode from Gradle files created/edited in AI Studio
           for p in ["app/build.gradle.kts", "app/build.gradle", "build.gradle.kts", "build.gradle"]:
               path = pathlib.Path(p)
               if path.exists():
                   text = path.read_text(encoding="utf-8")
-                  m = re.search(r'versionName\s*=?\s*["\']([^"\']+)["\']', text)
-                  if m:
-                      version = m.group(1).strip()
+                  if not version:
+                      m = re.search(r'versionName\s*=?\s*["\']([^"\']+)["\']', text)
+                      if m:
+                          version = m.group(1).strip()
+                  if base_version_code is None:
+                      mc = re.search(r'\b(?:baseVersionCode|versionCode)\s*=?\s*(\d+)', text)
+                      if mc:
+                          base_version_code = int(mc.group(1))
+                  if version and base_version_code is not None:
                       break
 
           # 2. Fallback to metadata.json or package.json if needed
@@ -60,6 +76,12 @@ jobs:
           if not version:
               raise SystemExit("ERROR: Could not find versionName in build.gradle(.kts) or version in metadata.json/package.json")
 
+          if base_version_code is None:
+              base_version_code = 1
+
+          run_number = int(os.environ.get("GITHUB_RUN_NUMBER", "1"))
+          ci_version_code = base_version_code + run_number
+
           tag_version = version if version.startswith("v") else f"v{version}"
           apk_name = f"PocketBioacoustics-{tag_version}.apk"
 
@@ -67,11 +89,14 @@ jobs:
               fh.write(f"raw_version={version}\n")
               fh.write(f"tag_version={tag_version}\n")
               fh.write(f"apk_name={apk_name}\n")
+              fh.write(f"ci_version_code={ci_version_code}\n")
 
-          print(f"AI Studio version: {version} -> APK: {apk_name}")
+          print(f"AI Studio version: {version} (base versionCode={base_version_code}, CI versionCode={ci_version_code}) -> APK: {apk_name}")
           EOF
 
       - name: Build APK
+        env:
+          CI_VERSION_CODE: ${{ steps.version.outputs.ci_version_code }}
         run: |
           if [ -f "./gradlew" ]; then
             chmod +x ./gradlew
@@ -82,7 +107,10 @@ jobs:
 
       - name: Rename APK with AI Studio version
         run: |
-          APK_PATH=$(find app/build/outputs/apk -type f -name "*.apk" | head -n 1)
+          APK_PATH=$(find app/build/outputs/apk/debug -maxdepth 2 -type f -name "*.apk" 2>/dev/null | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            APK_PATH=$(find app/build/outputs/apk -type f -name "*.apk" | head -n 1)
+          fi
           if [ -z "$APK_PATH" ]; then
             echo "ERROR: No APK generated!"
             exit 1
@@ -105,6 +133,7 @@ jobs:
           generate_release_notes: true
           body: |
             ### 📲 How to Install on Android
+            - **Version**: `${{ steps.version.outputs.raw_version }}` (build `${{ steps.version.outputs.ci_version_code }}`)
             1. Tap **${{ steps.version.outputs.apk_name }}** under **Assets** below to download.
             2. Open the downloaded file on your Android device.
             3. Tap **Install** (if prompted, allow *Install from Unknown Sources*).

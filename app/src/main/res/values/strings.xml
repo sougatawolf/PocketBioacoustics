@@ -32,7 +32,12 @@
     <string name="archive_save_folder_label">SAVE FOLDER</string>
     <string name="archive_change_folder_button">Change</string>
     <string name="archive_reset_folder_button">Default</string>
-    <string name="empty_archive_reinstall_hint">Recordings stay safe on your device if you uninstall. After reinstalling, tap Change and select Recordings/PocketBioacoustics to reload older files.</string>
+    <string name="empty_archive_reinstall_hint">Recordings stay safe on your device if you uninstall. Grant audio media access to auto-detect older files, or tap Change to select any folder.</string>
+    <string name="archive_autodetect_title">Auto-Detect Existing Recordings</string>
+    <string name="archive_autodetect_body">Allow audio media access so PocketBioacoustics automatically restores prior recordings after reinstalling.</string>
+    <string name="archive_autodetect_button">Allow Access</string>
+    <string name="archive_autodetect_settings_button">Settings</string>
+    <string name="archive_provenance_app_badge">PocketBioacoustics</string>
     <string name="user_interface_tour">User Interface Tour</string>
     <string name="gps_handheld_recommended_badge">Recommended</string>
 </resources>

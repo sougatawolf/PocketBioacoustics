@@ -39,12 +39,29 @@ interface AudioSegmentWriter : Closeable {
     fun writePcm(buffer: ByteArray, length: Int)
 }
 
+object RecordingProvenance {
+    const val SOFTWARE_SIGNATURE = "PocketBioacoustics"
+    private val TIMESTAMP_FILE_REGEX = Regex("^\\d{8}_\\d{6}(?:_\\d+)?$")
+
+    fun isLegacyTimestampFileName(displayName: String): Boolean {
+        return TIMESTAMP_FILE_REGEX.matches(displayName.trim())
+    }
+
+    fun containsAppSignature(rawBytes: ByteArray, length: Int = rawBytes.size): Boolean {
+        if (length <= 0) return false
+        val safeLen = minOf(length, rawBytes.size)
+        val text = String(rawBytes, 0, safeLen, Charsets.ISO_8859_1)
+        return text.contains(SOFTWARE_SIGNATURE, ignoreCase = false)
+    }
+}
+
 data class ParsedAudioMetadata(
     val format: RecordingFileFormat,
     val sampleRateHz: Int,
     val channels: Int,
     val bitsPerSample: Int,
-    val durationMs: Long
+    val durationMs: Long,
+    val createdByApp: Boolean = false
 )
 
 object AudioSegmentWriterFactory {
@@ -72,7 +89,8 @@ object AudioMetadataParser {
                     sampleRateHz = it.sampleRateHz,
                     channels = it.channels,
                     bitsPerSample = it.bitsPerSample,
-                    durationMs = it.durationMs
+                    durationMs = it.durationMs,
+                    createdByApp = it.createdByApp
                 )
             }
             RecordingFileFormat.AIFF -> AiffFormat.parse(file)

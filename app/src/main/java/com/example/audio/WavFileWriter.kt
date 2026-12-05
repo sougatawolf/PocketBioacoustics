@@ -46,6 +46,12 @@ class WavFileWriter(
         if (closed) return
         closed = true
         try {
+            if (dataBytesWritten > 0L && (dataBytesWritten and 1L) != 0L) {
+                outputStream?.write(0)
+            }
+            if (dataBytesWritten > 0L) {
+                outputStream?.write(WavHeader.createPocketBioacousticsInfoChunk())
+            }
             outputStream?.flush()
             outputStream?.close()
         } finally {
@@ -53,7 +59,8 @@ class WavFileWriter(
         }
 
         if (dataBytesWritten > 0L && file.exists()) {
-            WavHeader.updateHeaderSizes(file, dataBytesWritten)
+            val riffPayloadBytes = (file.length() - 8L).coerceAtLeast(36L)
+            WavHeader.updateHeaderSizes(file, dataBytesWritten, riffPayloadBytes)
         } else if (file.exists()) {
             file.delete()
         }

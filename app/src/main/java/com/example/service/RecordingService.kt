@@ -195,7 +195,11 @@ class RecordingService : Service() {
         val isArmedTrigger = state.status == RecordingStatus.ARMED_TRIGGER
         val isTriggeredRecording = state.status == RecordingStatus.RECORDING && state.triggerConfig.enabled
         val segElapsed = Formatters.formatDurationHms(state.currentSegmentElapsedMs)
-        val recDurationText = Formatters.formatDurationShort(state.targetRecordingDurationSeconds)
+        val recDurationText = if (state.isRecordingDurationLimited) {
+            Formatters.formatDurationShort(state.targetRecordingDurationSeconds)
+        } else {
+            "Unlimited"
+        }
         val intervalText = Formatters.formatDurationShort(state.targetIntervalSeconds)
         val batteryLevel = app.batteryMonitor.snapshot.value.levelPercent
 
@@ -264,7 +268,11 @@ class RecordingService : Service() {
                     Formatters.formatDurationHms(state.triggerAutoStopRemainingMs)
                 } if silent"
             state.effectiveContinuousNoGap ->
-                "$segElapsed / $recDurationText • Continuous ${state.fileFormat.label} loop"
+                if (state.isRecordingDurationLimited) {
+                    "$segElapsed / $recDurationText • Continuous ${state.fileFormat.label} loop"
+                } else {
+                    "$segElapsed • Continuous ${state.fileFormat.label} (no time limit)"
+                }
             else -> "$segElapsed / $recDurationText • Then wait $intervalText"
         }
         val body = if (state.batterySaverActive && !isLowBatteryPaused) {

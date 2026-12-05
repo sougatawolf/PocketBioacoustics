@@ -21,12 +21,14 @@ object AlacFormat {
                 return null
             }
             val durationMs = (totalSamples * 1000L) / alacInfo.sampleRateHz.toLong()
+            val createdByApp = RecordingProvenance.containsAppSignature(moovBytes)
             ParsedAudioMetadata(
                 format = RecordingFileFormat.ALAC,
                 sampleRateHz = alacInfo.sampleRateHz,
                 channels = alacInfo.channels,
                 bitsPerSample = alacInfo.bitsPerSample,
-                durationMs = durationMs
+                durationMs = durationMs,
+                createdByApp = createdByApp
             )
         } catch (_: Exception) {
             null
@@ -555,9 +557,43 @@ class AlacFileWriter(
             out.write(mdia)
         }
 
+        val metaHdlr = box("hdlr") { out ->
+            writeU32BE(out, 0)
+            writeU32BE(out, 0)
+            writeAscii(out, "mdir")
+            writeAscii(out, "appl")
+            out.write(ByteArray(8))
+            out.write(0)
+        }
+
+        val dataBox = box("data") { out ->
+            writeU32BE(out, 1) // UTF-8 string
+            writeU32BE(out, 0) // locale
+            out.write(RecordingProvenance.SOFTWARE_SIGNATURE.toByteArray(Charsets.UTF_8))
+        }
+
+        val encoderItem = box("\u00A9too") { out ->
+            out.write(dataBox)
+        }
+
+        val ilst = box("ilst") { out ->
+            out.write(encoderItem)
+        }
+
+        val meta = box("meta") { out ->
+            writeU32BE(out, 0) // version + flags
+            out.write(metaHdlr)
+            out.write(ilst)
+        }
+
+        val udta = box("udta") { out ->
+            out.write(meta)
+        }
+
         return box("moov") { out ->
             out.write(mvhd)
             out.write(trak)
+            out.write(udta)
         }
     }
 

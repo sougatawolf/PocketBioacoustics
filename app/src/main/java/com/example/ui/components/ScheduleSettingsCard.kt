@@ -64,7 +64,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -165,7 +164,7 @@ fun ScheduleSettingsCard(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        modifier = Modifier.autoScrollMarquee()
                     )
                 }
 
@@ -203,8 +202,9 @@ fun ScheduleSettingsCard(
                             MaterialTheme.colorScheme.onSecondaryContainer
                         },
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        modifier = Modifier
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .autoScrollMarquee()
                     )
                 }
             }
@@ -463,14 +463,14 @@ fun ScheduleSettingsCard(
                                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
                                     color = MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    modifier = Modifier.autoScrollMarquee()
                                 )
                                 Text(
                                     text = "Tap to edit • Idle until start date",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    modifier = Modifier.autoScrollMarquee()
                                 )
                             }
                         }
@@ -955,7 +955,7 @@ private fun ScheduleForLaterDialog(
                             Text(
                                 text = "Start on Record",
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                modifier = Modifier.autoScrollMarquee()
                             )
                         }
 
@@ -976,7 +976,7 @@ private fun ScheduleForLaterDialog(
                             Text(
                                 text = "Start Now",
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                modifier = Modifier.autoScrollMarquee()
                             )
                         }
                     }
@@ -1053,7 +1053,7 @@ private fun ScheduleModeTile(
                         MaterialTheme.colorScheme.onSurface
                     },
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    modifier = Modifier.autoScrollMarquee()
                 )
                 Text(
                     text = mode.subtitle,
@@ -1064,7 +1064,7 @@ private fun ScheduleModeTile(
                         MaterialTheme.colorScheme.onSurfaceVariant
                     },
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    modifier = Modifier.autoScrollMarquee()
                 )
             }
         }

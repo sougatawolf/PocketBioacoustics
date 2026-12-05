@@ -1,9 +1,15 @@
 package com.example.data
 
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import androidx.core.content.ContextCompat
 import com.example.audio.GpsCoordinate
+import com.example.audio.ParsedAudioMetadata
 import com.example.audio.RecordingFileFormat
+import com.example.audio.RecordingProvenance
 import java.io.File
 
 data class RecordingFile(
@@ -22,7 +28,9 @@ data class RecordingFile(
     val gpsAccuracyMeters: Float? = null,
     val contentUri: Uri? = null,
     val isSafDocument: Boolean = false,
-    val fileExtension: String = file.extension.ifEmpty { format.extension }
+    val fileExtension: String = file.extension.ifEmpty { format.extension },
+    val createdByPocketBioacoustics: Boolean = false,
+    val relativeSubfolder: String? = null
 ) {
     val fileNameWithExtension: String
         get() = "$displayName.${fileExtension.ifEmpty { format.extension }}"
@@ -39,6 +47,22 @@ data class RecordingFile(
         }
 }
 
+object AudioMediaPermissionHelper {
+    fun requiredPermission(sdkInt: Int = Build.VERSION.SDK_INT): String? {
+        return when {
+            sdkInt >= Build.VERSION_CODES.TIRAMISU -> Manifest.permission.READ_MEDIA_AUDIO
+            sdkInt >= Build.VERSION_CODES.M -> Manifest.permission.READ_EXTERNAL_STORAGE
+            else -> null
+        }
+    }
+
+    fun hasAudioReadPermission(context: Context): Boolean {
+        val permission = requiredPermission() ?: return true
+        return ContextCompat.checkSelfPermission(context, permission) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+}
+
 object RecordingsFolderNaming {
     const val SUBFOLDER_NAME = "PocketBioacoustics"
     const val DEFAULT_DISPLAY_PATH_API31 = "Recordings/$SUBFOLDER_NAME/"
@@ -51,6 +75,25 @@ object RecordingsFolderNaming {
             sdkInt >= Build.VERSION_CODES.Q -> DEFAULT_DISPLAY_PATH_API29
             else -> DEFAULT_DISPLAY_PATH_LEGACY
         }
+    }
+
+    fun isPocketBioacousticsPath(pathOrLabel: String?): Boolean {
+        if (pathOrLabel.isNullOrBlank()) return false
+        return pathOrLabel.split('/', '\\', ':')
+            .any { segment ->
+                segment.equals(SUBFOLDER_NAME, ignoreCase = true) ||
+                    segment.equals("WaveLoop", ignoreCase = true)
+            }
+    }
+
+    fun isCreatedByPocketBioacoustics(
+        meta: ParsedAudioMetadata,
+        baseName: String,
+        folderOrRelativePath: String?
+    ): Boolean {
+        return meta.createdByApp ||
+            RecordingProvenance.isLegacyTimestampFileName(baseName) ||
+            isPocketBioacousticsPath(folderOrRelativePath)
     }
 
     fun formatDisplayPath(

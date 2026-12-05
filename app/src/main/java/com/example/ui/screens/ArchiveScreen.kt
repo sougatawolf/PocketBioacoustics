@@ -13,7 +13,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -80,7 +83,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.example.R
@@ -97,10 +99,17 @@ import com.example.ui.components.PlaybackWaveformCanvas
 import com.example.ui.components.SegmentedDiskUsageBar
 import com.example.ui.components.SpectrogramZoomToolbar
 import com.example.ui.components.TimeWindowZoomToolbar
+import com.example.ui.components.autoScrollMarquee
 import com.example.ui.tour.TourTargetId
 import com.example.ui.tour.tourTarget
 import com.example.util.Formatters
 import kotlinx.coroutines.launch
+
+internal const val ARCHIVE_WIDE_BREAKPOINT_DP = 520f
+
+internal fun isWideArchiveLayout(availableWidthDp: Float): Boolean {
+    return availableWidthDp >= ARCHIVE_WIDE_BREAKPOINT_DP
+}
 
 @Composable
 fun ArchiveScreen(
@@ -124,6 +133,10 @@ fun ArchiveScreen(
     onDeleteRecording: (RecordingFile) -> Unit,
     onExportRecording: (RecordingFile, Uri) -> Unit,
     onGoToStudio: () -> Unit,
+    showAudioAutoDetectPrompt: Boolean = false,
+    onRequestAudioPermission: () -> Unit = {},
+    onOpenAppSettings: () -> Unit = {},
+    onDismissAudioAutoDetectPrompt: () -> Unit = {},
     activeTourTarget: TourTargetId? = null,
     modifier: Modifier = Modifier
 ) {
@@ -232,6 +245,7 @@ fun ArchiveScreen(
                         totalSizeBytes = archiveState.totalSizeBytes,
                         activeFolderDisplay = archiveState.activeFolderDisplay,
                         isCustomFolder = archiveState.isCustomFolder,
+                        pocketBioacousticsFilesCount = archiveState.pocketBioacousticsFilesCount,
                         storageUsageEstimate = storageUsageEstimate,
                         onRefresh = onRefresh,
                         onChangeFolderClick = ::launchFolderPicker,
@@ -244,6 +258,16 @@ fun ArchiveScreen(
                         },
                         modifier = Modifier.tourTarget(TourTargetId.ARCHIVE_FOLDER)
                     )
+                }
+
+                if (showAudioAutoDetectPrompt) {
+                    item(key = "audio_autodetect_prompt") {
+                        AutoDetectRecordingsCard(
+                            onAllowClick = onRequestAudioPermission,
+                            onSettingsClick = onOpenAppSettings,
+                            onDismissClick = onDismissAudioAutoDetectPrompt
+                        )
+                    }
                 }
 
                 item(key = "playback_telemetry_window") {
@@ -319,6 +343,8 @@ fun ArchiveScreen(
                         ) {
                             EmptyArchiveState(
                                 isSearchFiltered = archiveState.searchQuery.isNotBlank(),
+                                showAutoDetectAction = showAudioAutoDetectPrompt,
+                                onAllowAutoDetect = onRequestAudioPermission,
                                 onClearSearch = { onSearchQueryChange("") },
                                 onGoToStudio = onGoToStudio
                             )
@@ -337,6 +363,7 @@ fun ArchiveScreen(
                             isLoaded = isLoaded,
                             isInspected = isInspected,
                             isPlaying = isPlaying,
+                            showProvenanceChip = archiveState.isCustomFolder && recording.createdByPocketBioacoustics,
                             onSelectInspect = {
                                 onInspectRecording(recording)
                                 coroutineScope.launch {
@@ -503,7 +530,7 @@ private fun PlaybackTelemetryCard(
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            modifier = Modifier.autoScrollMarquee()
                         )
                         Text(
                             text = "${Formatters.formatClockTimeHms(playingEpochMs)}  (${
@@ -554,14 +581,16 @@ private fun PlaybackTelemetryCard(
                         val ext = recording?.fileExtension?.ifEmpty { recording.format.extension }
                         Text(
                             text = if (recording != null) {
-                                "${recording.displayName}.$ext • ${recording.format.label} ${sampleRateHz / 1000f}k"
+                                "${recording.displayName}.$ext • ${recording.format.label} ${
+                                    Formatters.formatSampleRateKhz(sampleRateHz)
+                                }"
                             } else {
                                 "STANDBY • NO RECORDING SELECTED"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            modifier = Modifier.autoScrollMarquee()
                         )
                         Spacer(modifier = Modifier.height(3.dp))
                         Text(
@@ -753,21 +782,24 @@ private fun PlaybackTelemetryCard(
             if (!isSpectrogramExpanded && recording != null) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     PlaybackMetricChip(
                         label = "START TIME",
-                        value = Formatters.formatClockTimeHms(startEpochMs)
+                        value = Formatters.formatClockTimeHms(startEpochMs),
+                        modifier = Modifier.weight(1f)
                     )
                     PlaybackMetricChip(
                         label = "PLAYING",
                         value = "${Formatters.formatDurationHms(positionMs)} / ${
                             Formatters.formatDurationHms(durationMs)
-                        }"
+                        }",
+                        modifier = Modifier.weight(1.25f)
                     )
                     PlaybackMetricChip(
                         label = "END TIME",
-                        value = Formatters.formatClockTimeHms(endEpochMs)
+                        value = Formatters.formatClockTimeHms(endEpochMs),
+                        modifier = Modifier.weight(1f)
                     )
                 }
             }
@@ -778,32 +810,41 @@ private fun PlaybackTelemetryCard(
 @Composable
 private fun PlaybackMetricChip(
     label: String,
-    value: String
+    value: String,
+    modifier: Modifier = Modifier
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = modifier
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
             horizontalAlignment = Alignment.Start
         ) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                modifier = Modifier.autoScrollMarquee()
             )
             Spacer(modifier = Modifier.height(2.dp))
             Text(
                 text = value,
                 style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                modifier = Modifier.autoScrollMarquee()
             )
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ArchiveSummaryCard(
     totalFiles: Int,
@@ -811,6 +852,7 @@ private fun ArchiveSummaryCard(
     totalSizeBytes: Long,
     activeFolderDisplay: String,
     isCustomFolder: Boolean,
+    pocketBioacousticsFilesCount: Int,
     storageUsageEstimate: StorageUsageEstimate,
     onRefresh: () -> Unit,
     onChangeFolderClick: () -> Unit,
@@ -829,132 +871,376 @@ private fun ArchiveSummaryCard(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = modifier.fillMaxWidth()
     ) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val isWide = isWideArchiveLayout(maxWidth.value)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Field Archive",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            modifier = Modifier.autoScrollMarquee()
+                        )
+                        val fileCountLabel = if (totalFiles == 1) "1 file" else "$totalFiles files"
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.testTag("archive_summary_metrics")
+                        ) {
+                            ArchiveMetricPill(text = fileCountLabel)
+                            ArchiveMetricPill(text = Formatters.formatDurationHms(totalDurationMs))
+                            ArchiveMetricPill(
+                                text = Formatters.formatFileSize(totalSizeBytes),
+                                emphasized = true
+                            )
+                            if (isCustomFolder && pocketBioacousticsFilesCount > 0) {
+                                ArchiveMetricPill(
+                                    text = "$pocketBioacousticsFilesCount PocketBioacoustics"
+                                )
+                            }
+                        }
+                    }
+                    IconButton(
+                        onClick = onRefresh,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("archive_refresh_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Refresh recordings"
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (isWide || !isCustomFolder) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderOpen,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.archive_save_folder_label),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    modifier = Modifier.autoScrollMarquee()
+                                )
+                                Text(
+                                    text = activeFolderDisplay,
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    modifier = Modifier
+                                        .autoScrollMarquee()
+                                        .testTag("active_recordings_folder_text")
+                                )
+                            }
+                            AnimatedVisibility(visible = isCustomFolder) {
+                                TextButton(
+                                    onClick = onResetDefaultFolder,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("reset_recordings_folder_button")
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.archive_reset_folder_button),
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                            FilledTonalButton(
+                                onClick = onChangeFolderClick,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("change_recordings_folder_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CreateNewFolder,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.archive_change_folder_button),
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.FolderOpen,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.tertiary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stringResource(R.string.archive_save_folder_label),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        modifier = Modifier.autoScrollMarquee()
+                                    )
+                                    Text(
+                                        text = activeFolderDisplay,
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        modifier = Modifier
+                                            .autoScrollMarquee()
+                                            .testTag("active_recordings_folder_text")
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                TextButton(
+                                    onClick = onResetDefaultFolder,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("reset_recordings_folder_button")
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.archive_reset_folder_button),
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                                FilledTonalButton(
+                                    onClick = onChangeFolderClick,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("change_recordings_folder_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CreateNewFolder,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = stringResource(R.string.archive_change_folder_button),
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                SegmentedDiskUsageBar(
+                    otherUsedFraction = snap.otherUsedFractionOfTotal,
+                    wavUsedFraction = snap.recordingsFractionOfTotal,
+                    wavColor = wavColor,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${Formatters.formatFileSize(snap.availableBytes)} free of ${
+                            Formatters.formatFileSize(snap.totalBytes)
+                        }",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .weight(1f)
+                            .autoScrollMarquee()
+                    )
+                    Text(
+                        text = "~${Formatters.formatEstimatedRuntime(storageUsageEstimate.audioMinutesAvailable)} audio left",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = wavColor,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ArchiveMetricPill(
+    text: String,
+    emphasized: Boolean = false
+) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = if (emphasized) {
+            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        },
+        border = BorderStroke(
+            1.dp,
+            if (emphasized) {
+                MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+            }
+        )
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontWeight = if (emphasized) FontWeight.Bold else FontWeight.SemiBold
+            ),
+            color = if (emphasized) {
+                MaterialTheme.colorScheme.onSecondaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+        )
+    }
+}
+
+@Composable
+private fun AutoDetectRecordingsCard(
+    onAllowClick: () -> Unit,
+    onSettingsClick: () -> Unit,
+    onDismissClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("archive_autodetect_card")
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.AudioFile,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
                     Text(
-                        text = "Field Archive",
-                        style = MaterialTheme.typography.titleLarge,
+                        text = stringResource(R.string.archive_autodetect_title),
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                    Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "$totalFiles files • ${Formatters.formatDurationHms(totalDurationMs)} • ${
-                            Formatters.formatFileSize(totalSizeBytes)
-                        }",
-                        style = MaterialTheme.typography.labelMedium,
+                        text = stringResource(R.string.archive_autodetect_body),
+                        style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 IconButton(
-                    onClick = onRefresh,
+                    onClick = onDismissClick,
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
-                        .testTag("archive_refresh_button")
+                        .testTag("archive_autodetect_dismiss")
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = "Refresh recordings"
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Dismiss auto-detect prompt"
                     )
                 }
             }
-
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.FolderOpen,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.tertiary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = stringResource(R.string.archive_save_folder_label),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = activeFolderDisplay,
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.testTag("active_recordings_folder_text")
-                        )
-                    }
-                    AnimatedVisibility(visible = isCustomFolder) {
-                        TextButton(
-                            onClick = onResetDefaultFolder,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("reset_recordings_folder_button")
-                        ) {
-                            Text(stringResource(R.string.archive_reset_folder_button))
-                        }
-                    }
-                    FilledTonalButton(
-                        onClick = onChangeFolderClick,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("change_recordings_folder_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.CreateNewFolder,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(stringResource(R.string.archive_change_folder_button))
-                    }
-                }
-            }
-
-            SegmentedDiskUsageBar(
-                otherUsedFraction = snap.otherUsedFractionOfTotal,
-                wavUsedFraction = snap.recordingsFractionOfTotal,
-                wavColor = wavColor,
-                modifier = Modifier.fillMaxWidth()
-            )
-
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "${Formatters.formatFileSize(snap.availableBytes)} free of ${
-                        Formatters.formatFileSize(snap.totalBytes)
-                    }",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = "~${Formatters.formatEstimatedRuntime(storageUsageEstimate.audioMinutesAvailable)} audio left",
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                    color = wavColor
-                )
+                TextButton(
+                    onClick = onSettingsClick,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("archive_autodetect_settings")
+                ) {
+                    Text(stringResource(R.string.archive_autodetect_settings_button))
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                FilledTonalButton(
+                    onClick = onAllowClick,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("archive_autodetect_allow")
+                ) {
+                    Text(stringResource(R.string.archive_autodetect_button))
+                }
             }
         }
     }
@@ -963,6 +1249,8 @@ private fun ArchiveSummaryCard(
 @Composable
 private fun EmptyArchiveState(
     isSearchFiltered: Boolean,
+    showAutoDetectAction: Boolean = false,
+    onAllowAutoDetect: () -> Unit = {},
     onClearSearch: () -> Unit,
     onGoToStudio: () -> Unit
 ) {
@@ -1004,21 +1292,40 @@ private fun EmptyArchiveState(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
-        Button(
-            onClick = if (isSearchFiltered) onClearSearch else onGoToStudio,
-            modifier = Modifier.testTag("empty_archive_cta")
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(if (isSearchFiltered) "Clear Search" else "Open Studio")
+            if (!isSearchFiltered && showAutoDetectAction) {
+                FilledTonalButton(
+                    onClick = onAllowAutoDetect,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("empty_archive_autodetect_cta")
+                ) {
+                    Text(stringResource(R.string.archive_autodetect_button))
+                }
+            }
+            Button(
+                onClick = if (isSearchFiltered) onClearSearch else onGoToStudio,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("empty_archive_cta")
+            ) {
+                Text(if (isSearchFiltered) "Clear Search" else "Open Studio")
+            }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RecordingFileCard(
     recording: RecordingFile,
     isLoaded: Boolean,
     isInspected: Boolean,
     isPlaying: Boolean,
+    showProvenanceChip: Boolean = false,
     onSelectInspect: () -> Unit,
     onTogglePlay: () -> Unit,
     onShare: () -> Unit,
@@ -1050,124 +1357,157 @@ private fun RecordingFileCard(
             .clickable { onSelectInspect() }
             .testTag("recording_card_${recording.displayName}")
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(
-                onClick = onTogglePlay,
-                colors = IconButtonDefaults.iconButtonColors(
-                    containerColor = if (isPlaying) {
-                        MaterialTheme.colorScheme.tertiary
-                    } else {
-                        MaterialTheme.colorScheme.surfaceContainerHighest
-                    },
-                    contentColor = if (isPlaying) {
-                        MaterialTheme.colorScheme.onTertiary
-                    } else {
-                        MaterialTheme.colorScheme.onSurface
-                    }
-                ),
-                modifier = Modifier
-                    .size(48.dp)
-                    .testTag("play_button_${recording.displayName}")
-            ) {
-                Icon(
-                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = if (isPlaying) "Pause ${recording.displayName}" else "Play ${recording.displayName}"
-                )
-            }
-
-            Spacer(modifier = Modifier.width(12.dp))
-
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val isWide = isWideArchiveLayout(maxWidth.value)
             val ext = recording.fileExtension.ifEmpty { recording.format.extension }
             val startEpochMs = Formatters.resolveRecordingStartMs(
                 displayName = recording.displayName,
                 createdAtMs = recording.createdAtMs,
                 durationMs = recording.durationMs
             )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "${recording.displayName}.$ext",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(modifier = Modifier.height(3.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.tertiaryContainer
-                    ) {
-                        Text(
-                            text = recording.format.label,
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
-                        )
-                    }
-                    Text(
-                        text = Formatters.formatDateTime(startEpochMs),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "•",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "${recording.sampleRateHz / 1000f}k • ${
-                            Formatters.formatFileSize(recording.sizeBytes)
-                        }",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                recording.gpsCoordinate?.let { coord ->
-                    Spacer(modifier = Modifier.height(3.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.LocationOn,
-                            contentDescription = "GPS coordinates",
-                            tint = MaterialTheme.colorScheme.tertiary,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        Text(
-                            text = coord.formatShort(),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.tertiary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
+            val sampleRateLabel = Formatters.formatSampleRateKhz(recording.sampleRateHz)
+            val sizeLabel = Formatters.formatFileSize(recording.sizeBytes)
 
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHighest
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = Formatters.formatDurationHms(recording.durationMs),
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                    color = if (highlighted) {
-                        MaterialTheme.colorScheme.tertiary
+                IconButton(
+                    onClick = onTogglePlay,
+                    colors = IconButtonDefaults.iconButtonColors(
+                        containerColor = if (isPlaying) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHighest
+                        },
+                        contentColor = if (isPlaying) {
+                            MaterialTheme.colorScheme.onTertiary
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
+                    ),
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("play_button_${recording.displayName}")
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (isPlaying) "Pause ${recording.displayName}" else "Play ${recording.displayName}"
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(12.dp))
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Text(
+                        text = "${recording.displayName}.$ext",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .autoScrollMarquee()
+                    )
+
+                    if (isWide) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RecordingFormatBadge(label = recording.format.label)
+                            Text(
+                                text = Formatters.formatDateTime(startEpochMs),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            RecordingMetadataChip(text = sampleRateLabel)
+                            RecordingMetadataChip(text = sizeLabel)
+                            if (showProvenanceChip) {
+                                RecordingMetadataChip(text = stringResource(R.string.archive_provenance_app_badge))
+                            }
+                            recording.relativeSubfolder?.let { sub ->
+                                RecordingMetadataChip(text = sub)
+                            }
+                        }
                     } else {
-                        MaterialTheme.colorScheme.onSurface
-                    },
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
-                )
-            }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RecordingFormatBadge(label = recording.format.label)
+                            Text(
+                                text = Formatters.formatDateTime(startEpochMs),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .autoScrollMarquee()
+                            )
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            RecordingMetadataChip(text = sampleRateLabel)
+                            RecordingMetadataChip(text = sizeLabel)
+                            if (showProvenanceChip) {
+                                RecordingMetadataChip(text = stringResource(R.string.archive_provenance_app_badge))
+                            }
+                            recording.relativeSubfolder?.let { sub ->
+                                RecordingMetadataChip(text = sub)
+                            }
+                        }
+                    }
+
+                    recording.gpsCoordinate?.let { coord ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.LocationOn,
+                                contentDescription = "GPS coordinates",
+                                tint = MaterialTheme.colorScheme.tertiary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = coord.formatShort(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.tertiary,
+                                maxLines = 1,
+                                modifier = Modifier.autoScrollMarquee()
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest
+                ) {
+                    Text(
+                        text = Formatters.formatDurationHms(recording.durationMs),
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                        color = if (highlighted) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                    )
+                }
 
             Box {
                 IconButton(
@@ -1227,6 +1567,42 @@ private fun RecordingFileCard(
                 }
             }
         }
+        }
+    }
+}
+
+@Composable
+private fun RecordingFormatBadge(label: String) {
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = MaterialTheme.colorScheme.tertiaryContainer
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+            color = MaterialTheme.colorScheme.onTertiaryContainer,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+        )
+    }
+}
+
+@Composable
+private fun RecordingMetadataChip(text: String) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.72f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+        )
     }
 }
 
@@ -1268,8 +1644,9 @@ private fun MiniAudioPlayerBar(
                     text = "${playbackState.activeFileName ?: "Playing"}.$playerExt",
                     style = MaterialTheme.typography.labelLarge,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .autoScrollMarquee()
                 )
                 IconButton(
                     onClick = onTogglePlayPause,

@@ -10,7 +10,8 @@ data class WavMetadata(
     val channels: Int,
     val bitsPerSample: Int,
     val dataBytes: Long,
-    val durationMs: Long
+    val durationMs: Long,
+    val createdByApp: Boolean = false
 )
 
 object WavHeader {
@@ -61,9 +62,32 @@ object WavHeader {
         return buffer.array()
     }
 
-    fun updateHeaderSizes(file: File, dataBytes: Long) {
+    fun createPocketBioacousticsInfoChunk(): ByteArray {
+        val softwareBytes = (RecordingProvenance.SOFTWARE_SIGNATURE + "\u0000")
+            .toByteArray(Charsets.US_ASCII)
+        val paddedSubSize = softwareBytes.size + (softwareBytes.size and 1)
+        val listPayloadSize = 4 + 8 + paddedSubSize
+        val totalChunkSize = 8 + listPayloadSize
+        val bb = ByteBuffer.allocate(totalChunkSize).order(ByteOrder.LITTLE_ENDIAN)
+        bb.put("LIST".toByteArray(Charsets.US_ASCII))
+        bb.putInt(listPayloadSize)
+        bb.put("INFO".toByteArray(Charsets.US_ASCII))
+        bb.put("ISFT".toByteArray(Charsets.US_ASCII))
+        bb.putInt(softwareBytes.size)
+        bb.put(softwareBytes)
+        if ((softwareBytes.size and 1) != 0) {
+            bb.put(0)
+        }
+        return bb.array()
+    }
+
+    fun updateHeaderSizes(
+        file: File,
+        dataBytes: Long,
+        totalRiffPayloadBytes: Long = 36L + dataBytes.coerceIn(0L, 0xFFFFFFFFL - 36L)
+    ) {
         val clampedDataBytes = dataBytes.coerceIn(0L, 0xFFFFFFFFL - 36L)
-        val chunkSize = (36L + clampedDataBytes).toInt()
+        val chunkSize = totalRiffPayloadBytes.coerceIn(36L, 0xFFFFFFFFL).toInt()
         val subChunk2Size = clampedDataBytes.toInt()
 
         RandomAccessFile(file, "rw").use { raf ->
@@ -95,6 +119,7 @@ object WavHeader {
                 var dataBytes = (file.length() - HEADER_SIZE).coerceAtLeast(0L)
                 var foundFmt = false
                 var foundData = false
+                var createdByApp = false
 
                 val chunkHeader = ByteArray(8)
                 while (raf.filePointer + 8 <= raf.length()) {
@@ -104,10 +129,12 @@ object WavHeader {
                         .order(ByteOrder.LITTLE_ENDIAN)
                         .int
                         .toLong() and 0xFFFFFFFFL
+                    val chunkStart = raf.filePointer
+                    val nextPos = chunkStart + chunkSize + (chunkSize and 1L)
 
                     when (chunkId) {
                         "fmt " -> {
-                            if (chunkSize >= 16 && raf.filePointer + 16 <= raf.length()) {
+                            if (chunkSize >= 16 && chunkStart + 16 <= raf.length()) {
                                 val fmtBytes = ByteArray(16)
                                 raf.readFully(fmtBytes)
                                 val bb = ByteBuffer.wrap(fmtBytes).order(ByteOrder.LITTLE_ENDIAN)
@@ -118,24 +145,30 @@ object WavHeader {
                                 bb.short // blockAlign
                                 bitsPerSample = bb.short.toInt().coerceAtLeast(8)
                                 foundFmt = true
-                                val remaining = chunkSize - 16
-                                if (remaining > 0) raf.seek(raf.filePointer + remaining)
                             } else {
                                 break
                             }
                         }
                         "data" -> {
-                            val available = (raf.length() - raf.filePointer).coerceAtLeast(0L)
+                            val available = (raf.length() - chunkStart).coerceAtLeast(0L)
                             dataBytes = if (chunkSize > 0L) minOf(chunkSize, available) else available
                             foundData = true
-                            break
                         }
-                        else -> {
-                            val nextPos = raf.filePointer + chunkSize + (chunkSize and 1L)
-                            if (nextPos > raf.length() || nextPos <= raf.filePointer) break
-                            raf.seek(nextPos)
+                        "LIST" -> {
+                            if (chunkSize in 4L..65536L && chunkStart + chunkSize <= raf.length()) {
+                                val listBytes = ByteArray(chunkSize.toInt())
+                                raf.readFully(listBytes)
+                                if (String(listBytes, 0, 4, Charsets.US_ASCII) == "INFO" &&
+                                    RecordingProvenance.containsAppSignature(listBytes)
+                                ) {
+                                    createdByApp = true
+                                }
+                            }
                         }
                     }
+
+                    if (nextPos > raf.length() || nextPos <= chunkStart) break
+                    raf.seek(nextPos)
                 }
 
                 if (!foundFmt && !foundData) return null
@@ -151,7 +184,8 @@ object WavHeader {
                     channels = channels,
                     bitsPerSample = bitsPerSample,
                     dataBytes = dataBytes,
-                    durationMs = durationMs
+                    durationMs = durationMs,
+                    createdByApp = createdByApp
                 )
             }
         } catch (_: Exception) {

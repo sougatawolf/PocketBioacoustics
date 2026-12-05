@@ -61,6 +61,23 @@ object AiffFormat {
         return out
     }
 
+    fun createPocketBioacousticsAnnoChunk(): ByteArray {
+        val textBytes = RecordingProvenance.SOFTWARE_SIGNATURE.toByteArray(Charsets.US_ASCII)
+        val paddedLen = textBytes.size + (textBytes.size and 1)
+        val out = ByteArray(8 + paddedLen)
+        out[0] = 'A'.code.toByte()
+        out[1] = 'N'.code.toByte()
+        out[2] = 'N'.code.toByte()
+        out[3] = 'O'.code.toByte()
+        val len = textBytes.size
+        out[4] = ((len ushr 24) and 0xFF).toByte()
+        out[5] = ((len ushr 16) and 0xFF).toByte()
+        out[6] = ((len ushr 8) and 0xFF).toByte()
+        out[7] = (len and 0xFF).toByte()
+        System.arraycopy(textBytes, 0, out, 8, textBytes.size)
+        return out
+    }
+
     fun updateHeaderSizes(file: File, pcmDataBytes: Long) {
         if (!file.exists()) return
         val bytesPerFrame = 2L // default fallback; updated below from COMM if possible
@@ -71,7 +88,7 @@ object AiffFormat {
             bytesPerFrame
         }
         val numFrames = pcmDataBytes / actualFrameBytes
-        val formSize = (46L + pcmDataBytes).coerceAtMost(0xFFFFFFFFL)
+        val formSize = (file.length() - 8L).coerceIn(46L, 0xFFFFFFFFL)
         val ssndSize = (8L + pcmDataBytes).coerceAtMost(0xFFFFFFFFL)
 
         RandomAccessFile(file, "rw").use { raf ->
@@ -98,6 +115,7 @@ object AiffFormat {
                 var numFrames = 0L
                 var bitsPerSample = 0
                 var sampleRateHz = 0
+                var createdByApp = false
 
                 val chunkHeader = ByteArray(8)
                 while (raf.filePointer + 8 <= raf.length()) {
@@ -113,6 +131,15 @@ object AiffFormat {
                         numFrames = readU32BE(comm, 2)
                         bitsPerSample = readU16BE(comm, 6)
                         sampleRateHz = decodeExtended80(comm, 8).toInt()
+                    } else if ((chunkId == "ANNO" || chunkId == "AUTH" || chunkId == "NAME") &&
+                        chunkSize in 1L..65536L &&
+                        chunkStart + chunkSize <= raf.length()
+                    ) {
+                        val textBytes = ByteArray(chunkSize.toInt())
+                        raf.readFully(textBytes)
+                        if (RecordingProvenance.containsAppSignature(textBytes)) {
+                            createdByApp = true
+                        }
                     }
                     val paddedSize = chunkSize + (chunkSize and 1L)
                     val nextPos = chunkStart + paddedSize
@@ -127,7 +154,8 @@ object AiffFormat {
                     sampleRateHz = sampleRateHz,
                     channels = channels,
                     bitsPerSample = bitsPerSample,
-                    durationMs = durationMs
+                    durationMs = durationMs,
+                    createdByApp = createdByApp
                 )
             }
         } catch (_: Exception) {
@@ -339,6 +367,9 @@ class AiffFileWriter(
         try {
             if ((pcmBytesWritten and 1L) != 0L) {
                 outputStream?.write(0)
+            }
+            if (pcmBytesWritten > 0L) {
+                outputStream?.write(AiffFormat.createPocketBioacousticsAnnoChunk())
             }
             outputStream?.flush()
             outputStream?.close()
