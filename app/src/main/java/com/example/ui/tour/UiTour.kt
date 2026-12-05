@@ -9,6 +9,7 @@ enum class TourTier(val label: String) {
 }
 
 enum class TourTargetId {
+    STUDIO_WORKFLOW_MODE,
     STUDIO_RECORD_BUTTON,
     STUDIO_FORMAT_GPS,
     STUDIO_DISPLAY,
@@ -86,6 +87,13 @@ object UiTourCatalog {
     const val ROUTE_ARCHIVE = "archive"
 
     val steps: List<UiTourStep> = listOf(
+        UiTourStep(
+            targetId = TourTargetId.STUDIO_WORKFLOW_MODE,
+            route = ROUTE_STUDIO,
+            tier = TourTier.BASIC,
+            title = "Handheld & Field / Schedule (ARU)",
+            description = "Choose Handheld for instant continuous capture without schedules, or Field / Schedule (ARU) for timed autonomous deployments."
+        ),
         UiTourStep(
             targetId = TourTargetId.STUDIO_RECORD_BUTTON,
             route = ROUTE_STUDIO,

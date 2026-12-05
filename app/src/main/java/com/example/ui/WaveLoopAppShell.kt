@@ -76,6 +76,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.R
 import com.example.audio.BatterySaverPolicy
+import com.example.audio.CaptureWorkflowMode
 import com.example.audio.MicrophoneDescriptorHelper
 import com.example.audio.RecordingStatus
 import com.example.audio.openAirplaneModeSettings
@@ -91,6 +92,18 @@ import com.example.util.Formatters
 
 const val ROUTE_STUDIO = "studio"
 const val ROUTE_ARCHIVE = "archive"
+
+internal fun shouldShowAirplaneModeTipOnSessionStart(
+    workflowMode: CaptureWorkflowMode,
+    isTourActive: Boolean,
+    isAirplaneModeOn: Boolean,
+    isBluetoothMic: Boolean
+): Boolean {
+    return workflowMode != CaptureWorkflowMode.HANDHELD &&
+        !isTourActive &&
+        !isAirplaneModeOn &&
+        !isBluetoothMic
+}
 
 @Composable
 fun WaveLoopAppShell(
@@ -148,7 +161,13 @@ fun WaveLoopAppShell(
             }
             val isBluetoothMic = selectedMic != null &&
                 MicrophoneDescriptorHelper.isBluetoothType(selectedMic.deviceType)
-            if (!airplaneOn && !isBluetoothMic) {
+            if (shouldShowAirplaneModeTipOnSessionStart(
+                    workflowMode = recordingState.workflowMode,
+                    isTourActive = uiTourState.isActive,
+                    isAirplaneModeOn = airplaneOn,
+                    isBluetoothMic = isBluetoothMic
+                )
+            ) {
                 airplaneTipKey++
                 showAirplaneModeTip = true
             }
@@ -531,7 +550,7 @@ fun WaveLoopAppShell(
         }
 
         AirplaneModeTipOverlay(
-            visible = showAirplaneModeTip,
+            visible = showAirplaneModeTip && recordingState.workflowMode != CaptureWorkflowMode.HANDHELD,
             tipKey = airplaneTipKey,
             recordingState = recordingState,
             settings = settings,

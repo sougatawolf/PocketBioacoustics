@@ -45,6 +45,7 @@ import com.example.data.RecorderSettings
 import com.example.data.RecordingSchedule
 import com.example.data.RecordingsFolderNaming
 import com.example.data.ScheduleMode
+import com.example.ui.shouldShowAirplaneModeTipOnSessionStart
 import com.example.ui.tour.TourTargetId
 import com.example.ui.tour.TourTier
 import com.example.ui.tour.UiTourCatalog
@@ -1126,8 +1127,9 @@ class WavRecorderUnitTest {
     @Test
     fun uiTourCatalog_andNavigator_progressesBasicToAdvancedAcrossBothTabs() {
         val steps = UiTourCatalog.steps
-        assertEquals(11, steps.size)
-        assertEquals(TourTargetId.STUDIO_RECORD_BUTTON, steps.first().targetId)
+        assertEquals(12, steps.size)
+        assertEquals(TourTargetId.STUDIO_WORKFLOW_MODE, steps[0].targetId)
+        assertEquals(TourTargetId.STUDIO_RECORD_BUTTON, steps[1].targetId)
         assertEquals(TourTier.BASIC, steps.first().tier)
         assertEquals(UiTourCatalog.ROUTE_STUDIO, steps.first().route)
         assertEquals(TourTargetId.ARCHIVE_INSPECTOR, steps.last().targetId)
@@ -1593,6 +1595,8 @@ class WavRecorderUnitTest {
         assertTrue(fieldSteps.any { it.targetId == TourTargetId.STUDIO_SCHEDULE })
 
         assertEquals(UiTourCatalog.steps.size - 2, handheldSteps.size)
+        assertEquals(TourTargetId.STUDIO_WORKFLOW_MODE, handheldSteps[0].targetId)
+        assertEquals(TourTargetId.STUDIO_RECORD_BUTTON, handheldSteps[1].targetId)
         assertFalse(handheldSteps.any { it.targetId == TourTargetId.STUDIO_INTERVAL })
         assertFalse(handheldSteps.any { it.targetId == TourTargetId.STUDIO_SCHEDULE })
         assertTrue(handheldSteps.any { it.targetId == TourTargetId.STUDIO_TRIGGER })
@@ -1774,5 +1778,41 @@ class WavRecorderUnitTest {
         assertEquals(67L, BatterySaverPolicy.NORMAL_UI_EMIT_INTERVAL_MS)
         assertEquals(4, BuildConfig.VERSION_CODE)
         assertEquals("1.3", BuildConfig.VERSION_NAME)
+    }
+
+    @Test
+    fun airplaneModeTip_suppressedInHandheldModeAndShownInFieldAruWhenRadiosOn() {
+        assertFalse(
+            shouldShowAirplaneModeTipOnSessionStart(
+                workflowMode = CaptureWorkflowMode.HANDHELD,
+                isTourActive = false,
+                isAirplaneModeOn = false,
+                isBluetoothMic = false
+            )
+        )
+        assertTrue(
+            shouldShowAirplaneModeTipOnSessionStart(
+                workflowMode = CaptureWorkflowMode.FIELD_ARU,
+                isTourActive = false,
+                isAirplaneModeOn = false,
+                isBluetoothMic = false
+            )
+        )
+        assertFalse(
+            shouldShowAirplaneModeTipOnSessionStart(
+                workflowMode = CaptureWorkflowMode.FIELD_ARU,
+                isTourActive = false,
+                isAirplaneModeOn = true,
+                isBluetoothMic = false
+            )
+        )
+        assertFalse(
+            shouldShowAirplaneModeTipOnSessionStart(
+                workflowMode = CaptureWorkflowMode.FIELD_ARU,
+                isTourActive = false,
+                isAirplaneModeOn = false,
+                isBluetoothMic = true
+            )
+        )
     }
 }

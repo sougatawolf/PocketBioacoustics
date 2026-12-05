@@ -28,6 +28,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -100,6 +102,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
@@ -818,6 +821,7 @@ private fun WorkflowModeSwitchBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .alpha(if (isRecordingActive) 0.72f else 1f)
+                .tourTarget(TourTargetId.STUDIO_WORKFLOW_MODE)
                 .testTag("workflow_mode_switch_bar")
         ) {
             Row(
@@ -1052,6 +1056,7 @@ private fun StudioBrandHeader(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FormatAndGpsSelectorBar(
     selectedFormat: RecordingFileFormat,
@@ -1195,7 +1200,8 @@ private fun FormatAndGpsSelectorBar(
 
             DropdownMenu(
                 expanded = gpsMenuExpanded,
-                onDismissRequest = { gpsMenuExpanded = false }
+                onDismissRequest = { gpsMenuExpanded = false },
+                modifier = Modifier.widthIn(min = 276.dp, max = 340.dp)
             ) {
                 GpsTagMode.entries.forEach { option ->
                     val isSelected = option == selectedGpsMode
@@ -1205,11 +1211,12 @@ private fun FormatAndGpsSelectorBar(
                         GpsTagMode.EACH_FILE -> "gps_option_each_file"
                     }
                     DropdownMenuItem(
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                         text = {
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
                                 ) {
                                     Text(
                                         text = option.label,
@@ -1220,7 +1227,10 @@ private fun FormatAndGpsSelectorBar(
                                             MaterialTheme.colorScheme.tertiary
                                         } else {
                                             MaterialTheme.colorScheme.onSurface
-                                        }
+                                        },
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.align(Alignment.CenterVertically)
                                     )
                                     if (option == GpsTagMode.EACH_FILE && isHandheldMode) {
                                         Surface(
@@ -1230,16 +1240,21 @@ private fun FormatAndGpsSelectorBar(
                                                 1.dp,
                                                 MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
                                             ),
-                                            modifier = Modifier.testTag("gps_each_file_recommended_badge")
+                                            modifier = Modifier
+                                                .align(Alignment.CenterVertically)
+                                                .testTag("gps_each_file_recommended_badge")
                                         ) {
                                             Text(
                                                 text = stringResource(R.string.gps_handheld_recommended_badge),
                                                 style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontSize = 10.sp,
+                                                    lineHeight = 12.sp,
                                                     fontWeight = FontWeight.SemiBold
                                                 ),
                                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                                                 maxLines = 1,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                softWrap = false,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
                                             )
                                         }
                                     }
